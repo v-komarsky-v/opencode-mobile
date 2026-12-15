@@ -19,4 +19,4 @@ First release of the OpenCode-based add-on. The ACP backend is the OpenCode CLI 
 - **Packaging**: prebuilt multi-arch GHCR images (`ghcr.io/v-komarsky-v/opencode-mobile-amd64`, `…-aarch64`), CI for the unit tests and the frontend syntax check, and a build workflow that tags the image with the version from `config.yaml`.
 - **Removed**: the previous sign-in flow (device-code login), the unsafe permission-skip mode, the bundled smart-home harness with its slash commands, and the previous workflows.
 
-**Measured ACP RSS: N MB** — placeholder. The number is filled in after the acceptance run on the target Home Assistant OS VM (`ps -o rss=,comm= -C opencode` after three prompts, reported in MB); see `DOCS.md → Memory budget`.
+**Measured ACP RSS: 172 MB** for the main `opencode acp` process (430 MB across its three processes: 176480, 174492 and 78596 KB), measured on the 2 GB HAOS VM on 2026-12-15 after several prompts (`ps -o rss=,comm= -C opencode`); see `DOCS.md → Memory budget`.

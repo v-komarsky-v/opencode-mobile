@@ -136,7 +136,7 @@ The OpenCode ACP backend is a long-lived Node process, and the add-on is meant t
 
 Measured on the acceptance installation (`ps -o rss=,comm= -C opencode` after three prompts):
 
-> **Measured ACP RSS: N MB** — placeholder, to be filled in after the acceptance run (it is also recorded in `CHANGELOG.md`).
+> **Measured ACP RSS: 172 MB** for the main `opencode acp` process (430 MB across its three processes), measured on the 2 GB HAOS VM on 2026-12-15 after several prompts; also recorded in `CHANGELOG.md`.
 
 If you see the agent restarting during long turns, raise the VM's memory before blaming the add-on.
 
