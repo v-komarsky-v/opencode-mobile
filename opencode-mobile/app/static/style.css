@@ -2067,6 +2067,11 @@ body {
   color: var(--text);
 }
 
+.composer-icon-btn.voice-active {
+  color: #ff6b6b;
+  background: rgba(255, 107, 107, 0.16);
+}
+
 .prompt-input {
   flex: 1;
   min-width: 0;

@@ -77,6 +77,7 @@
     promptInput: $("prompt-input"),
     btnSend: $("btn-send"),
     btnStop: $("btn-stop"),
+    btnVoice: $("btn-voice"),
     toast: $("toast"),
   };
 
@@ -2334,6 +2335,63 @@
 
   els.btnSend.addEventListener("click", submitPrompt);
   els.btnStop.addEventListener("click", () => sendWS({ type: "cancel" }));
+
+  // Voice input via the Web Speech API (Chrome/Edge; guarded where unsupported).
+  let voiceRec = null;
+  let voiceBase = "";
+  let voiceFinal = "";
+  function setVoiceActive(active) {
+    if (!els.btnVoice) return;
+    els.btnVoice.classList.toggle("voice-active", active);
+    els.btnVoice.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+  if (els.btnVoice) {
+    els.btnVoice.addEventListener("click", () => {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        showToast("Voice input is not supported in this browser");
+        return;
+      }
+      if (voiceRec) {
+        try { voiceRec.stop(); } catch (e) { /* already stopped */ }
+        return;
+      }
+      const rec = new SR();
+      rec.lang = navigator.language || "ru-RU";
+      rec.interimResults = true;
+      rec.continuous = false;
+      voiceBase = els.promptInput.value ? els.promptInput.value.replace(/\s+$/, "") + " " : "";
+      voiceFinal = "";
+      rec.onresult = (event) => {
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const r = event.results[i];
+          if (r.isFinal) voiceFinal += r[0].transcript;
+          else interim += r[0].transcript;
+        }
+        els.promptInput.value = voiceBase + voiceFinal + interim;
+        autoResizeInput();
+        updateSendEnabled();
+      };
+      rec.onerror = (event) => {
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          showToast("Microphone permission denied");
+        }
+      };
+      rec.onend = () => {
+        if (voiceRec === rec) voiceRec = null;
+        setVoiceActive(false);
+      };
+      voiceRec = rec;
+      try {
+        rec.start();
+        setVoiceActive(true);
+      } catch (e) {
+        voiceRec = null;
+        showToast("Voice input could not start");
+      }
+    });
+  }
 
   function submitPrompt() {
     const text = els.promptInput.value.trim();

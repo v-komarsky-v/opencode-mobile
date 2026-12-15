@@ -210,6 +210,18 @@ class TestAddonPackaging(unittest.TestCase):
         self.assertNotIn("Antigravity", html + js)
         self.assertIn("OpenCode", html)
 
+    def test_frontend_voice_input(self) -> None:
+        html = (ADDON / "app/static/index.html").read_text(encoding="utf-8")
+        js = (ADDON / "app/static/app.js").read_text(encoding="utf-8")
+        self.assertIn('id="btn-voice"', html)
+        self.assertIn('btnVoice: $("btn-voice")', js)
+        # Web Speech API with vendor prefix fallback, interim results live into
+        # the prompt field, language from the browser (ru-RU default).
+        self.assertIn("window.SpeechRecognition || window.webkitSpeechRecognition", js)
+        self.assertIn('navigator.language || "ru-RU"', js)
+        self.assertIn("interimResults = true", js)
+        self.assertIn("Voice input is not supported in this browser", js)
+
     def test_frontend_has_no_donor_vocabulary(self) -> None:
         for name in ("index.html", "app.js", "style.css"):
             text = (ADDON / "app/static" / name).read_text(encoding="utf-8").lower()
