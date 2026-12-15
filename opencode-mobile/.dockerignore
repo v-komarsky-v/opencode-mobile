@@ -1,0 +1,11 @@
+# Build-context hygiene: the image copies `app/` verbatim, so local bytecode
+# and caches from the checkout must never be sent to the builder.
+.git/
+.venv/
+**/__pycache__/
+*.py[cod]
+**/*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+*.log
+.DS_Store

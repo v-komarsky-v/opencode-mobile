@@ -1,0 +1,26 @@
+#!/usr/bin/with-contenv bashio
+# ==============================================================================
+# Home Assistant Add-on: OpenCode Mobile
+# Runs the Mobile Chat Web UI + ACP bridge on the Ingress port 7681
+# ==============================================================================
+export HOME=/data/home
+export PATH="/usr/local/bin:${PATH}"
+
+if [ -f /etc/profile.d/opencode-mobile.sh ]; then
+    # shellcheck disable=SC1091
+    source /etc/profile.d/opencode-mobile.sh
+fi
+
+export PORT=7681
+export HOST=0.0.0.0
+export WORK_DIR="${WORK_DIR:-/homeassistant}"
+export ENABLE_TERMINAL="${ENABLE_TERMINAL:-true}"
+
+if [ "${ENABLE_TERMINAL}" = "true" ]; then
+    export TTYD_UPSTREAM="http://127.0.0.1:7682"
+else
+    export TTYD_UPSTREAM=""
+fi
+
+bashio::log.info "Starting OpenCode Mobile Web UI on port ${PORT} (workdir: ${WORK_DIR})..."
+exec python3 /opt/opencode-mobile/server.py

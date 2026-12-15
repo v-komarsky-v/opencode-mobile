@@ -1,0 +1,13 @@
+configuration:
+  working_directory:
+    name: Working Directory
+    description: Default directory opened by the OpenCode agent (normally `/homeassistant`).
+  permission_mode:
+    name: Default Permission Mode
+    description: How the agent asks for approval before running commands or editing files (`ask` prompts every time, `allow` runs without asking).
+  enable_ha_mcp:
+    name: Auto-Wire Home Assistant MCP Server
+    description: Automatically connects the OpenCode CLI to Home Assistant's built-in Model Context Protocol Server (`/api/mcp`) using Supervisor authentication when the integration is enabled in Home Assistant.
+  enable_terminal_tab:
+    name: Enable Terminal Fallback Tab
+    description: Run an internal `ttyd` shell accessible from the slide-out menu for sign-in or raw CLI access.

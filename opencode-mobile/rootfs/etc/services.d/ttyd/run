@@ -1,0 +1,46 @@
+#!/usr/bin/with-contenv bashio
+# ==============================================================================
+# Home Assistant Add-on: OpenCode Mobile
+# Runs local-only ttyd on 127.0.0.1:7682 for the optional Terminal tab fallback
+# ==============================================================================
+export HOME=/data/home
+export PATH="/usr/local/bin:${PATH}"
+
+if [ -f /etc/profile.d/opencode-mobile.sh ]; then
+    # shellcheck disable=SC1091
+    source /etc/profile.d/opencode-mobile.sh
+fi
+
+export WORK_DIR="${WORK_DIR:-/homeassistant}"
+export ENABLE_TERMINAL="${ENABLE_TERMINAL:-true}"
+
+if [ "${ENABLE_TERMINAL}" != "true" ]; then
+    bashio::log.info "Terminal fallback tab disabled by configuration."
+    exec sleep infinity
+fi
+
+if [ ! -d "${WORK_DIR}" ]; then
+    WORK_DIR="/config"
+fi
+
+if [ ! -s /usr/share/ttyd/index.html ] && [ -x /usr/local/bin/prepare-ttyd-ui ]; then
+    /usr/local/bin/prepare-ttyd-ui || true
+fi
+
+INDEX_ARGS=()
+if [ -s /usr/share/ttyd/index.html ]; then
+    INDEX_ARGS=(--index /usr/share/ttyd/index.html)
+fi
+
+bashio::log.info "Starting internal Terminal fallback (ttyd) on 127.0.0.1:7682..."
+exec ttyd \
+    --port 7682 \
+    --interface 127.0.0.1 \
+    --writable \
+    --cwd "${WORK_DIR}" \
+    "${INDEX_ARGS[@]}" \
+    -t fontSize=14 \
+    -t scrollback=20000 \
+    -t disableResizeOverlay=true \
+    -t theme='{"background":"#0f1419","foreground":"#e6edf3","cursor":"#38bdf8","selectionBackground":"#264f78"}' \
+    /usr/local/bin/terminal-entrypoint

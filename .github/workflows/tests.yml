@@ -1,0 +1,45 @@
+name: tests
+
+on:
+  push:
+    paths:
+      - "opencode-mobile/**"
+      - "tests/**"
+      - ".github/workflows/tests.yml"
+  pull_request:
+    paths:
+      - "opencode-mobile/**"
+      - "tests/**"
+      - ".github/workflows/tests.yml"
+
+permissions:
+  contents: read
+
+# A second push to the same ref makes the first run irrelevant.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: python 3.11 + node syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: pip install -r opencode-mobile/requirements-dev.txt
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      # `node` ships with the runner image.  Same check the packaging tests run
+      # locally, and the cheapest guard against a frontend file that does not
+      # parse (the browser would show a blank Ingress panel).
+      - name: Frontend syntax
+        run: node --check opencode-mobile/app/static/app.js

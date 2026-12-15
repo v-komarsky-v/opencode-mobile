@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Home Assistant Add-on: OpenCode Mobile
+# Renders the global OpenCode configuration (/data/home/.config/opencode/
+# opencode.json) from the add-on options: the default model, the tool permission
+# policy and the Home Assistant MCP server.
+#
+# Idempotent: keys the user added to opencode.json survive a re-render, and the
+# file itself is replaced atomically (0600) by config_renderer.py.  An unusable
+# existing file is moved to a reserved .bak name, never overwritten or deleted.
+#
+# The renderer reports what it actually did on stdout as exactly one JSON line:
+#   {"disposition": "<code>", "backup": "<path>" | null}
+# with four codes — rendered, rendered-after-quarantine, failed-untouched,
+# failed-after-quarantine — plus this script's own `unknown` state, used when no
+# trustworthy line arrived.  Logging never competes with that line: the fallbacks
+# below write to stderr, and bashio's own logger — which writes to stdout — is
+# only ever called after the line has been read.  This script turns the line into
+# a log line and never guesses the state of the file.
+# ==============================================================================
+set -e
+
+export HOME=/data/home
+export PATH="/usr/local/bin:${PATH}"
+
+CONFIG_DIR="${HOME}/.config/opencode"
+CONFIG_PATH="${CONFIG_DIR}/opencode.json"
+
+# bashio helpers ship with the Home Assistant base image.
+if [ -f /usr/lib/bashio/bashio.sh ]; then
+    # shellcheck disable=SC1091
+    source /usr/lib/bashio/bashio.sh
+fi
+
+# Plain fallbacks keep the script usable when it is run outside of the image.
+# Both fallbacks write to stderr: stdout is reserved for the renderer's JSON line,
+# so the "stdout carries exactly the disposition" rule holds even when bashio is
+# absent.  The real bashio logger writes to stdout by design; it is never called
+# while the renderer's output is being captured, so it cannot corrupt the line.
+if ! declare -F bashio::log.info >/dev/null 2>&1; then
+    bashio::log.info() { echo "[opencode-mobile] INFO: $*" >&2; }
+fi
+if ! declare -F bashio::log.warning >/dev/null 2>&1; then
+    bashio::log.warning() { echo "[opencode-mobile] WARNING: $*" >&2; }
+fi
+if ! declare -F bashio::config >/dev/null 2>&1; then
+    bashio::config() { echo "${2:-null}"; }
+fi
+
+# The option defaults mirror config.yaml.  A missing option comes back as either
+# an empty string or the literal "null" depending on the bashio version, so both
+# are normalised to the documented default before the renderer validates them.
+PERMISSION_MODE="$(bashio::config 'permission_mode' 'ask')"
+if [ -z "${PERMISSION_MODE}" ] || [ "${PERMISSION_MODE}" = "null" ]; then
+    PERMISSION_MODE="ask"
+fi
+
+ENABLE_HA_MCP="$(bashio::config 'enable_ha_mcp' 'true')"
+if [ -z "${ENABLE_HA_MCP}" ] || [ "${ENABLE_HA_MCP}" = "null" ]; then
+    ENABLE_HA_MCP="true"
+fi
+
+mkdir -p "${CONFIG_DIR}"
+
+# The renderer validates --ha-mcp strictly and exits non-zero on anything it does
+# not recognise, so a typo is reported here rather than guessed at.  Its stderr and
+# log lines reach the add-on log untouched; stdout carries exactly one JSON line:
+#   {"disposition": "...", "backup": "..." | null}
+# Assigning with `||` keeps `set -e` from aborting here, so a failure can be
+# reported as a warning before the status is propagated.
+RENDER_STATUS=0
+RENDER_OUTPUT="$(python3 /opt/opencode-mobile/config_renderer.py \
+    --path "${CONFIG_PATH}" \
+    --permission-mode "${PERMISSION_MODE}" \
+    --ha-mcp "${ENABLE_HA_MCP}")" || RENDER_STATUS=$?
+
+# The JSON is decoded into NUL-separated fields, never line- or whitespace-split:
+# a backup path may contain spaces, single quotes, newlines or a leading dash, and
+# every one of those used to truncate or misparse.  `readarray -d ''` stops only at
+# NUL (which a path cannot contain), `-t` drops the terminator, and each field is
+# read whole into one array element.  No second dependency: the decoding uses the
+# same python3 that already runs the renderer.
+RENDER_FIELDS=()
+if [ -n "${RENDER_OUTPUT}" ] && command -v python3 >/dev/null 2>&1; then
+    readarray -t -d '' RENDER_FIELDS < <(printf '%s' "${RENDER_OUTPUT}" | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    data = None
+if not isinstance(data, dict):
+    data = {}
+disposition = data.get("disposition")
+backup = data.get("backup")
+sys.stdout.write((disposition if isinstance(disposition, str) else "") + "\0")
+# A null (or absent) backup emits no second field at all, so an empty string can
+# never be mistaken for a path and an empty path is never invented.
+if isinstance(backup, str) and backup:
+    sys.stdout.write(backup + "\0")
+' 2>/dev/null)
+fi
+RENDER_DISPOSITION="${RENDER_FIELDS[0]:-}"
+RENDER_BACKUP="${RENDER_FIELDS[1]:-}"
+
+# What actually happened.  `unknown` is a first-class state: a renderer killed
+# after the atomic replace but before printing had already written the new file,
+# so neither "rendered" nor "nothing was written" is safe to claim.  A disposition
+# that does not match the exit status is treated as unknown for the same reason.
+RENDER_STATE="unknown"
+if [ "${RENDER_DISPOSITION}" = "rendered" ] && [ "${RENDER_STATUS}" -eq 0 ]; then
+    RENDER_STATE="rendered"
+elif [ "${RENDER_DISPOSITION}" = "rendered-after-quarantine" ] && [ "${RENDER_STATUS}" -eq 0 ] \
+    && [ -n "${RENDER_BACKUP}" ]; then
+    RENDER_STATE="rendered"
+elif [ "${RENDER_DISPOSITION}" = "failed-untouched" ] && [ "${RENDER_STATUS}" -ne 0 ]; then
+    RENDER_STATE="failed"
+elif [ "${RENDER_DISPOSITION}" = "failed-after-quarantine" ] && [ "${RENDER_STATUS}" -ne 0 ] \
+    && [ -n "${RENDER_BACKUP}" ]; then
+    RENDER_STATE="failed"
+fi
+
+case "${RENDER_STATE}" in
+    rendered)
+        if [ "${RENDER_DISPOSITION}" = "rendered-after-quarantine" ]; then
+            bashio::log.warning "The previous opencode.json was unusable; it was moved to ${RENDER_BACKUP} and a new one was rendered."
+        fi
+        bashio::log.info "Rendered ${CONFIG_PATH} (permission mode: ${PERMISSION_MODE}, Home Assistant MCP: ${ENABLE_HA_MCP})."
+        ;;
+    failed)
+        if [ "${RENDER_DISPOSITION}" = "failed-after-quarantine" ]; then
+            bashio::log.warning "opencode.json was not rendered; the previous file was moved to ${RENDER_BACKUP} and no new configuration was written."
+        else
+            bashio::log.warning "opencode.json was not rendered; the existing file was not modified."
+        fi
+        exit "${RENDER_STATUS}"
+        ;;
+    *)
+        bashio::log.warning "opencode.json may or may not have been rendered: the renderer exited with status ${RENDER_STATUS} without reporting a result. Check ${CONFIG_PATH} and any ${CONFIG_PATH}.bak* file."
+        if [ "${RENDER_STATUS}" -eq 0 ]; then
+            exit 1
+        fi
+        exit "${RENDER_STATUS}"
+        ;;
+esac

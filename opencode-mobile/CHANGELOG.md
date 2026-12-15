@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to **OpenCode Mobile for Home Assistant** are documented in this file.
+
+Version numbering starts at `0.1.0` for the OpenCode backend. Licensed under MIT — see LICENSE.
+
+## 0.1.0
+
+First release of the OpenCode-based add-on. The ACP backend is the OpenCode CLI (`opencode acp`, pinned to `2.5.1` in the image); everything below was re-pointed or rewritten for it.
+
+- **New ACP backend**: the add-on speaks the Agent Client Protocol to `opencode acp`, maps its `configOptions` (`model`, `effort`/`thought_level`, `mode`) into the UI selectors and answers permission requests in the session's configured mode.
+- **Provider sign-in from the UI**: a **Connect a provider** dialog imports the JSON from `opencode auth export`, saves an API key per provider (`opencode auth login --method key`), lists the connected providers and can disconnect one. Secrets are wiped from the fields as soon as they are sent or when the dialog closes; the add-on never reads a key back.
+- **`opencode.json` is rendered on every start** from the add-on options: `$schema`, the `permission` block derived from `permission_mode`, and the Home Assistant MCP server. Hand-written `model`, theme, providers and your own MCP servers are preserved; an unparsable file is moved aside to a `.bak*` backup instead of being deleted, and the disposition is logged.
+- **Home Assistant MCP**: `http://supervisor/core/api/mcp` is registered with `Authorization: Bearer {env:SUPERVISOR_TOKEN}`. The placeholder is resolved by the CLI in-process — the token is never written to disk.
+- **Free-tier default model**: `opencode/deepseek-v4.1-flash-free`, switchable from the drawer without restarting the add-on; a provider quota error is shown in the chat as the provider sent it.
+- **Mobile-first Ingress UI**: streaming Markdown with tables, code blocks, collapsible reasoning, grouped tool calls and inline diffs; multi-session drawer with pin/rename/delete, mid-turn follow-up queueing and on-demand loading of older history.
+- **Optional Terminal tab** (`ttyd`, Ingress-only) as the interactive fallback for `opencode auth login` and raw CLI work.
+- **Slash commands**: `/usage`, `/model`, `/mode`, `/conversations`, `/new`, `/clear`, `/models`, `/version`, `/terminal`, `/restart`, `/help`, plus Home Assistant shortcuts that go through the MCP server.
+- **Packaging**: prebuilt multi-arch GHCR images (`ghcr.io/v-komarsky-v/opencode-mobile-amd64`, `…-aarch64`), CI for the unit tests and the frontend syntax check, and a build workflow that tags the image with the version from `config.yaml`.
+- **Removed**: the previous sign-in flow (device-code login), the unsafe permission-skip mode, the bundled smart-home harness with its slash commands, and the previous workflows.
+
+**Measured ACP RSS: N MB** — placeholder. The number is filled in after the acceptance run on the target Home Assistant OS VM (`ps -o rss=,comm= -C opencode` after three prompts, reported in MB); see `DOCS.md → Memory budget`.

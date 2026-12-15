@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+if [ -f /etc/profile.d/opencode-mobile.sh ]; then
+    # shellcheck disable=SC1091
+    source /etc/profile.d/opencode-mobile.sh
+fi
+
+export HOME=/data/home
+WORK_DIR="${WORK_DIR:-/homeassistant}"
+cd "${WORK_DIR}" 2>/dev/null || cd /homeassistant 2>/dev/null || true
+
+clear
+echo -e "\033[1;36mOpenCode Mobile — Fallback Terminal\033[0m"
+echo -e "Working directory: $(pwd)"
+echo -e "Tip: \033[1;32mRun opencode auth login here if you need to sign in interactively\033[0m, then tap \033[1mBack to Chat\033[0m."
+echo ""
+exec /bin/bash -l

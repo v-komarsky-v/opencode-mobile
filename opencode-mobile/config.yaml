@@ -1,0 +1,35 @@
+name: OpenCode Mobile
+version: "0.1.0"
+slug: opencode_mobile
+url: "https://github.com/v-komarsky-v/opencode-mobile"
+image: "ghcr.io/v-komarsky-v/opencode-mobile-{arch}"
+description: "Mobile-first native chat Web UI for the OpenCode CLI in Home Assistant Ingress, powered by ACP with an optional Terminal tab fallback."
+arch:
+  - aarch64
+  - amd64
+startup: services
+boot: auto
+init: false
+ingress: true
+ingress_port: 7681
+panel_icon: mdi:robot-outline
+panel_title: OpenCode
+homeassistant_api: true
+hassio_api: true
+hassio_role: manager
+map:
+  - homeassistant_config:rw
+  - app_config:rw
+  - share:rw
+  - ssl:ro
+  - backup:rw
+options:
+  working_directory: "/homeassistant"
+  permission_mode: "ask"
+  enable_ha_mcp: true
+  enable_terminal_tab: true
+schema:
+  working_directory: str
+  permission_mode: "list(ask|allow)"
+  enable_ha_mcp: bool
+  enable_terminal_tab: bool

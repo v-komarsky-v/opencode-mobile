@@ -1,0 +1,73 @@
+name: build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "opencode-mobile/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# A second push to main cancels the run it supersedes; the images of the older
+# commit would be overwritten by the newer ones anyway.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `arch` is both the add-on's architecture name (config.yaml, the
+          # Dockerfile's BUILD_ARCH) and the suffix of the image name.
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      # The tag has to match `version:` in the manifest, or the Supervisor keeps
+      # looking for an image tag that was never published.
+      - name: Read add-on version
+        id: addon
+        shell: bash
+        run: |
+          read -r version < <(python3 -c 'import pathlib; print(next(line.split(":", 1)[1].strip().strip("\"") for line in pathlib.Path("opencode-mobile/config.yaml").read_text(encoding="utf-8").splitlines() if line.startswith("version:")))')
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Add-on version: ${version}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./opencode-mobile
+          platforms: ${{ matrix.platform }}
+          # Selects the `ghcr.io/home-assistant/${BUILD_ARCH}-base-debian:bookworm`
+          # base image and the architecture-specific CLI downloads inside it.
+          build-args: |
+            BUILD_ARCH=${{ matrix.arch }}
+          push: true
+          tags: |
+            ghcr.io/v-komarsky-v/opencode-mobile-${{ matrix.arch }}:${{ steps.addon.outputs.version }}
+            ghcr.io/v-komarsky-v/opencode-mobile-${{ matrix.arch }}:latest
