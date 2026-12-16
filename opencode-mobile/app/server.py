@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -24,6 +25,128 @@ logger = logging.getLogger("opencode.server")
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
+
+# Gemini speech-to-text (``x-goog-api-key`` header auth; the key never leaves
+# the add-on).  The preferred model is tried first and the previous generation
+# only when the preferred one answers 400/404 (unavailable).
+GEMINI_TRANSCRIBE_MODELS = ("gemini-transcribe-1", "gemini-3.5-transcribe")
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+ALLOWED_AUDIO_MIME_TYPES = frozenset(
+    {
+        "audio/webm",
+        "audio/ogg",
+        "audio/wav",
+        "audio/mp3",
+        "audio/m4a",
+        "audio/aac",
+        "audio/flac",
+    }
+)
+# Decoded-size cap, far below the API's 20 MB inline limit.
+MAX_TRANSCRIBE_AUDIO_BYTES = 8 * 1024 * 1024
+
+
+class GeminiTranscribeError(Exception):
+    """A public-safe transcription failure reason (never carries key/audio)."""
+
+    def __init__(self, reason: str, status: int | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status
+
+
+def _load_gemini_api_key(options_path: Path | None = None) -> str:
+    """Add-on option first (``/data/options.json``), env var as the fallback.
+
+    The value is never logged.
+    """
+    path = Path(options_path) if options_path is not None else Path("/data/options.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - missing/unreadable options is "not configured"
+        data = {}
+    if isinstance(data, dict):
+        value = str(data.get("gemini_api_key") or "").strip()
+        if value:
+            return value
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def _extract_transcript(payload: Any) -> str:
+    parts: list[str] = []
+    try:
+        candidates = payload.get("candidates") or []
+        for cand in candidates:
+            content = cand.get("content") or {}
+            for part in content.get("parts") or []:
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+    except AttributeError:
+        return ""
+    return "".join(parts).strip()
+
+
+async def _gemini_transcribe(
+    api_key: str,
+    audio_b64: str,
+    mime_type: str,
+    *,
+    session: Any = None,
+) -> str:
+    """Transcribe inline base64 audio via Gemini ``generateContent``.
+
+    Injectable through ``session`` so tests never touch the network.  Raises
+    :class:`GeminiTranscribeError` with a short public-safe reason on failure.
+    """
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"inline_data": {"mime_type": mime_type, "data": audio_b64}}],
+            }
+        ],
+        "generationConfig": {"audioTranscriptionConfig": {"mode": "SMART"}},
+    }
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    timeout = aiohttp.ClientTimeout(total=60)
+    own_session = session is None
+    if own_session:
+        session = aiohttp.ClientSession(timeout=timeout)
+    try:
+        for index, model in enumerate(GEMINI_TRANSCRIBE_MODELS):
+            url = f"{GEMINI_API_BASE}/{model}:generateContent"
+            try:
+                async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
+                    if resp.status == 200:
+                        try:
+                            data = await resp.json()
+                        except Exception as exc:  # noqa: BLE001
+                            raise GeminiTranscribeError("bad response from Gemini") from exc
+                        text = _extract_transcript(data)
+                        if not text:
+                            raise GeminiTranscribeError("bad response from Gemini")
+                        return text
+                    if resp.status in (400, 404) and index < len(GEMINI_TRANSCRIBE_MODELS) - 1:
+                        # Preferred model unavailable: retry once on the fallback.
+                        continue
+                    if resp.status == 429:
+                        raise GeminiTranscribeError("quota exceeded (HTTP 429)", status=429)
+                    raise GeminiTranscribeError(
+                        f"HTTP {resp.status} from Gemini", status=resp.status
+                    )
+            except GeminiTranscribeError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError) as exc:
+                raise GeminiTranscribeError("network error") from exc
+    finally:
+        if own_session:
+            await session.close()
+    raise GeminiTranscribeError("transcription failed")
+
+
+async def _default_transcriber(api_key: str, audio_b64: str, mime_type: str) -> str:
+    return await _gemini_transcribe(api_key, audio_b64, mime_type)
 
 
 def _compute_asset_version() -> str:
@@ -50,6 +173,8 @@ def create_app(
     acp: ACPClient | None = None,
     auth: AuthManager | None = None,
     ttyd_url: str | None = None,
+    gemini_api_key: str | None = None,
+    transcriber: Any = None,
 ) -> web.Application:
     work_dir = _resolve_working_dir(os.environ.get("WORK_DIR", "/homeassistant"))
     client = acp or ACPClient(cwd=work_dir)
@@ -65,6 +190,12 @@ def create_app(
     asset_version = _compute_asset_version()
     app["acp"] = client
     app["auth"] = auth_mgr
+    # ``None`` reads the add-on option (env fallback); an explicit "" stays
+    # unconfigured.  Only the boolean is ever logged, never the key.
+    resolved_key = _load_gemini_api_key() if gemini_api_key is None else gemini_api_key
+    app["gemini_api_key"] = resolved_key
+    app["transcriber"] = transcriber or _default_transcriber
+    logger.info("Gemini transcription %s", "configured" if resolved_key else "not configured")
     app["ttyd_url"] = terminal_upstream
     app["websockets"] = set()
     app["http_client"] = None
@@ -192,6 +323,8 @@ def create_app(
                         send_json,
                         data,
                         terminal_enabled=bool(terminal_upstream),
+                        gemini_api_key=app.get("gemini_api_key", ""),
+                        transcriber=app.get("transcriber"),
                     )
                 elif msg.type == WSMsgType.ERROR:
                     logger.warning("WebSocket closed with error: %s", ws.exception())
@@ -376,6 +509,8 @@ async def _dispatch_ws_command(
     send_json: Any,
     data: dict[str, Any],
     terminal_enabled: bool | None = None,
+    gemini_api_key: str = "",
+    transcriber: Any = None,
 ) -> None:
     cmd = data.get("type")
     try:
@@ -480,6 +615,77 @@ async def _dispatch_ws_command(
                 return
             result = await client.run_cli_info(sub)
             await send_json({"type": "local_command_result", **result})
+        elif cmd == "transcribe":
+            # Voice transcription: validated here, transcribed server-side so
+            # the Gemini key never reaches the browser.  Every failure is the
+            # plain WS `error` shape; the UI falls back to Web Speech on it.
+            async def _transcribe_error(reason: str) -> None:
+                await send_json(
+                    {
+                        "type": "error",
+                        "error": (
+                            f"Gemini transcription unavailable: {reason}; "
+                            "using browser recognition"
+                        ),
+                    }
+                )
+
+            raw_mime = data.get("mimeType") or data.get("mime_type") or ""
+            mime_type = (
+                str(raw_mime).split(";")[0].strip().lower()
+                if isinstance(raw_mime, str)
+                else ""
+            )
+            if mime_type not in ALLOWED_AUDIO_MIME_TYPES:
+                await _transcribe_error(f"unsupported audio type {mime_type or '(none)'}")
+                return
+            audio = data.get("audio")
+            if not isinstance(audio, str) or not audio.strip():
+                await _transcribe_error("missing audio")
+                return
+            audio_b64 = "".join(audio.split())
+            # Reject oversized payloads on encoded length before decoding.
+            if len(audio_b64) > (MAX_TRANSCRIBE_AUDIO_BYTES * 4 // 3) + 4:
+                await _transcribe_error(
+                    f"audio too large (max {MAX_TRANSCRIBE_AUDIO_BYTES // (1024 * 1024)} MB)"
+                )
+                return
+            try:
+                decoded = base64.b64decode(audio_b64, validate=True)
+            except ValueError:
+                await _transcribe_error("invalid base64 audio")
+                return
+            if not decoded:
+                await _transcribe_error("missing audio")
+                return
+            if len(decoded) > MAX_TRANSCRIBE_AUDIO_BYTES:
+                await _transcribe_error(
+                    f"audio too large (max {MAX_TRANSCRIBE_AUDIO_BYTES // (1024 * 1024)} MB)"
+                )
+                return
+            if not gemini_api_key:
+                await _transcribe_error("no Gemini API key configured")
+                return
+            call = transcriber or _default_transcriber
+            try:
+                text = await call(gemini_api_key, audio_b64, mime_type)
+            except GeminiTranscribeError as exc:
+                reason = exc.reason
+                if gemini_api_key in reason:
+                    reason = reason.replace(gemini_api_key, "***")
+                logger.warning("Transcription failed (%s)", type(exc).__name__)
+                await _transcribe_error(reason)
+                return
+            except Exception as exc:  # noqa: BLE001 - never echo upstream detail
+                logger.warning("Transcription failed (%s)", type(exc).__name__)
+                await _transcribe_error("network error")
+                return
+            if not isinstance(text, str) or not text.strip():
+                await _transcribe_error("empty transcription")
+                return
+            await send_json(
+                {"type": "transcribe_result", "text": text.strip(), "engine": "gemini"}
+            )
         elif cmd == "prompt":
             res = await client.send_prompt(
                 text=str(data.get("text") or ""),

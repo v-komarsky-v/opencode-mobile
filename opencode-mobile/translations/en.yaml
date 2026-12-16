@@ -11,3 +11,6 @@ configuration:
   enable_terminal_tab:
     name: Enable Terminal Fallback Tab
     description: Run an internal `ttyd` shell accessible from the slide-out menu for sign-in or raw CLI access.
+  gemini_api_key:
+    name: Gemini API Key (Voice Transcription)
+    description: Optional Google AI Studio API key used only inside the add-on to transcribe voice input with Gemini. Leave empty to use browser speech recognition.

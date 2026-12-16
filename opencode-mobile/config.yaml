@@ -28,8 +28,10 @@ options:
   permission_mode: "ask"
   enable_ha_mcp: true
   enable_terminal_tab: true
+  gemini_api_key: ""
 schema:
   working_directory: str
   permission_mode: "list(ask|allow)"
   enable_ha_mcp: bool
   enable_terminal_tab: bool
+  gemini_api_key: str

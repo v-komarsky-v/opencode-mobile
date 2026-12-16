@@ -125,7 +125,13 @@ class TestAddonPackaging(unittest.TestCase):
         self.assertEqual(set(cfg["arch"]), {"amd64", "aarch64"})
         self.assertEqual(
             set(cfg["options"]),
-            {"working_directory", "permission_mode", "enable_ha_mcp", "enable_terminal_tab"},
+            {
+                "working_directory",
+                "permission_mode",
+                "enable_ha_mcp",
+                "enable_terminal_tab",
+                "gemini_api_key",
+            },
         )
         self.assertEqual(set(cfg["options"]), set(cfg["schema"]))
 
@@ -156,12 +162,14 @@ class TestAddonPackaging(unittest.TestCase):
         self.assertEqual(cfg["options"]["permission_mode"], "ask")
         self.assertIs(cfg["options"]["enable_ha_mcp"], True)
         self.assertIs(cfg["options"]["enable_terminal_tab"], True)
+        self.assertEqual(cfg["options"]["gemini_api_key"], "")
 
         schema = cfg["schema"]
         self.assertEqual(schema["working_directory"], "str")
         self.assertEqual(schema["permission_mode"], "list(ask|allow)")
         self.assertEqual(schema["enable_ha_mcp"], "bool")
         self.assertEqual(schema["enable_terminal_tab"], "bool")
+        self.assertEqual(schema["gemini_api_key"], "str")
 
     def test_python_files_compile(self) -> None:
         for py_file in (ADDON / "app").glob("*.py"):
