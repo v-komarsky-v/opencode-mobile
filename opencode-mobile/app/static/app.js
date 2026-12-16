@@ -2639,10 +2639,21 @@
   if (els.btnVoice) {
     els.btnVoice.addEventListener("click", () => {
       // Armed fallback first: this tap is the user gesture browsers require
-      // before starting SpeechRecognition/microphone access.
+      // before starting SpeechRecognition/microphone access. The attempt
+      // always consumes the flag — if browser dictation cannot start here
+      // (no SpeechRecognition, or start() throws), fall through to the
+      // Gemini path below within this same click instead of re-arming a
+      // permanently unavailable browser path.
       if (state.browserVoiceArmed) {
-        startBrowserVoice();
-        return;
+        state.browserVoiceArmed = false;
+        let browserStarted = false;
+        try {
+          browserStarted = startBrowserVoice();
+        } finally {
+          state.browserVoiceArmed = false;
+        }
+        if (browserStarted) return;
+        showToast("Browser dictation unavailable — recording with Gemini");
       }
       if (voiceRec) {
         try { voiceRec.stop(); } catch (e) { /* already stopped */ }

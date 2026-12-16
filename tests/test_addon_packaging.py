@@ -862,10 +862,11 @@ const navigator = {
 const originalMediaDevices = navigator.mediaDevices;
 let srStarts = 0;
 let srStops = 0;
+let srThrow = false;
 const srInstances = [];
 class FakeSR {
   constructor() { srInstances.push(this); }
-  start() { srStarts += 1; }
+  start() { if (srThrow) throw new Error("sr start boom"); srStarts += 1; }
   stop() { srStops += 1; if (this.onend) this.onend(); }
 }
 const window = { SpeechRecognition: FakeSR, webkitSpeechRecognition: undefined };
@@ -923,7 +924,8 @@ function lastRecorder() {
 }
 function resetVoice() {
   toasts.length = 0; sentWS.length = 0; capturedTimers.length = 0;
-  srStarts = 0; srStops = 0; srInstances.length = 0;
+  srStarts = 0; srStops = 0; srThrow = false; srInstances.length = 0;
+  window.SpeechRecognition = FakeSR; window.webkitSpeechRecognition = undefined;
   gumMode = "ok"; gumCalls = 0; lastStream = null; gumDeferred = null;
   FakeMediaRecorder.mode = "ok"; FakeMediaRecorder.instances.length = 0;
   fileReaderMode = "ok"; sendWSResult = true;
@@ -1138,6 +1140,52 @@ _VOICE_SCENARIOS = r"""
     };
   });
 
+  // Armed but no SpeechRecognition at all: the single tap must clear the
+  // flag and fall through to the Gemini path in the SAME click.
+  await scenario("armedNoSR", async () => {
+    resetVoice();
+    state.browserVoiceArmed = true;
+    window.SpeechRecognition = undefined;
+    window.webkitSpeechRecognition = undefined;
+    clickVoice();
+    const syncSnap = {
+      armed: state.browserVoiceArmed, gumCalls, srStarts,
+      instances: FakeMediaRecorder.instances.length,
+    };
+    await flush();
+    results.armedNoSR = {
+      sync: syncSnap,
+      afterFlush: {
+        armed: state.browserVoiceArmed, gumCalls, srStarts,
+        recCreated: !!lastRecorder(),
+        instances: FakeMediaRecorder.instances.length,
+        toasts: toasts.slice(),
+      },
+    };
+  });
+
+  // Armed and SpeechRecognition.start() throws: same fall-through.
+  await scenario("armedSRThrows", async () => {
+    resetVoice();
+    state.browserVoiceArmed = true;
+    srThrow = true;
+    clickVoice();
+    const syncSnap = {
+      armed: state.browserVoiceArmed, gumCalls, srStarts,
+      instances: FakeMediaRecorder.instances.length,
+    };
+    await flush();
+    results.armedSRThrows = {
+      sync: syncSnap,
+      afterFlush: {
+        armed: state.browserVoiceArmed, gumCalls, srStarts,
+        recCreated: !!lastRecorder(),
+        instances: FakeMediaRecorder.instances.length,
+        toasts: toasts.slice(),
+      },
+    };
+  });
+
   console.log(JSON.stringify(results));
 })().catch((e) => {
   console.log(JSON.stringify({ fatal: String((e && e.stack) || e) }));
@@ -1264,6 +1312,30 @@ class TestFrontendVoiceRecording(unittest.TestCase):
         self.assertTrue(failed["armed"])
         self.assertEqual(failed["srStarts"], 0)
         self.assertFalse(failed["pending"])
+
+    def test_armed_fallback_without_speech_recognition_falls_through_to_gemini(self) -> None:
+        results = self._run()
+        snap = results["armedNoSR"]
+        # Flag cleared by the attempted armed tap, Gemini entered in the
+        # same click (getUserMedia already called synchronously).
+        self.assertFalse(snap["sync"]["armed"])
+        self.assertEqual(snap["sync"]["gumCalls"], 1)
+        self.assertEqual(snap["sync"]["srStarts"], 0)
+        # And the recording actually started; no sticky re-arm.
+        self.assertTrue(snap["afterFlush"]["recCreated"])
+        self.assertEqual(snap["afterFlush"]["instances"], 1)
+        self.assertFalse(snap["afterFlush"]["armed"])
+        self.assertEqual(snap["afterFlush"]["srStarts"], 0)
+
+    def test_armed_fallback_with_throwing_speech_recognition_falls_through(self) -> None:
+        results = self._run()
+        snap = results["armedSRThrows"]
+        self.assertFalse(snap["sync"]["armed"])
+        self.assertEqual(snap["sync"]["gumCalls"], 1)
+        self.assertEqual(snap["sync"]["srStarts"], 0)
+        self.assertTrue(snap["afterFlush"]["recCreated"])
+        self.assertEqual(snap["afterFlush"]["instances"], 1)
+        self.assertFalse(snap["afterFlush"]["armed"])
 
     def test_websocket_close_clears_pending_transcription(self) -> None:
         results = self._run()
