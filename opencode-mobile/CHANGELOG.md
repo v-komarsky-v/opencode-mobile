@@ -4,6 +4,13 @@ All notable changes to **OpenCode Mobile for Home Assistant** are documented in 
 
 Licensed under MIT — see LICENSE.
 
+## 0.1.3
+
+- **Ingress source check**: the web server now rejects any request whose remote address is not the Home Assistant Supervisor ingress proxy (`172.30.32.2`) or loopback, so another add-on on the hassio network can no longer connect to the agent unauthenticated.
+- **Responsive chat connection**: slow WebSocket commands (voice transcription, local CLI info commands, provider sign-in/out and ACP restart) now run as background tasks per connection, so Stop, model/mode switches, sync and session actions stay responsive while they run; pending tasks are cancelled when the client disconnects, and provider-auth changes are serialized with a lock.
+- **`ha-api` hardening**: concurrent state-cache refreshes use unique temporary files instead of one shared `.tmp`, and the `states` command no longer uses `eval` — cache paths containing spaces now work.
+- **Terminal proxy headers**: the terminal (ttyd) proxy forwards only an allowlist of headers upstream instead of passing through ingress cookies/authorization headers.
+
 ## 0.1.2
 
 - **Gemini voice transcription**: the microphone button now records audio in the browser (`MediaRecorder`), sends it to the add-on, and the server transcribes it with Gemini (`gemini-transcribe-1`, SMART mode, with one retry on `gemini-3.5-transcribe`). The result is appended to the prompt field. Configure it with the new optional `gemini_api_key` add-on option (a Google AI Studio key; a free tier exists) — the key stays inside the add-on and is never sent to the browser.

@@ -117,7 +117,7 @@ class TestAddonPackaging(unittest.TestCase):
         cfg = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(cfg["slug"], "opencode_mobile")
         self.assertEqual(cfg["name"], "OpenCode Mobile")
-        self.assertEqual(cfg["version"], "0.1.2")
+        self.assertEqual(cfg["version"], "0.1.3")
         self.assertEqual(cfg["image"], "ghcr.io/v-komarsky-v/opencode-mobile-{arch}")
         self.assertEqual(cfg["ingress_port"], 7681)
         self.assertEqual(cfg["panel_title"], "OpenCode")
@@ -351,6 +351,109 @@ class TestAddonPackaging(unittest.TestCase):
         self.assertIn("export HOME=/data/home", profile)
         # Config values must be shell-escaped, never spliced into "${...}" literals.
         self.assertNotRegex(profile, r'export\s+\w+="\$\{')
+
+
+class TestHaApiScript(unittest.TestCase):
+    """`ha-api`: no eval, quoted paths, a cache that survives parallel refreshes."""
+
+    HA_API = ADDON / "rootfs/usr/local/bin/ha-api"
+
+    def _env(self, cache_file: Path, extra_path: str = "") -> dict:
+        env = dict(os.environ)
+        env["SUPERVISOR_TOKEN"] = "test-token"
+        env["HA_CACHE_FILE"] = str(cache_file)
+        env["HA_API_BASE"] = "http://fake-supervisor/core/api"
+        env["HA_API_NO_COLUMN"] = "1"
+        if extra_path:
+            env["PATH"] = extra_path + os.pathsep + env.get("PATH", "")
+        return env
+
+    def _fake_curl_bin(self, root: Path) -> str:
+        bindir = root / "bin"
+        bindir.mkdir()
+        curl = bindir / "curl"
+        curl.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' '[{\"entity_id\":\"light.kitchen\",\"state\":\"on\","
+            "\"attributes\":{\"friendly_name\":\"Kitchen\"}},"
+            "{\"entity_id\":\"sensor.temperature\",\"state\":\"21\","
+            "\"attributes\":{\"friendly_name\":\"Temperature\"}}]'\n",
+            encoding="utf-8",
+        )
+        curl.chmod(0o755)
+        return str(bindir)
+
+    def test_ha_api_has_no_eval_and_uses_unique_cache_temp(self) -> None:
+        text = self.HA_API.read_text(encoding="utf-8")
+        self.assertNotIn("eval", text)
+        self.assertNotIn("${CACHE_FILE}.tmp", text)
+        self.assertIn("mktemp", text)
+        res = subprocess.run(["bash", "-n", str(self.HA_API)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_states_reads_a_fresh_cache_at_a_path_with_a_space(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ha api space ") as tmp:
+            cache = Path(tmp) / "cache dir" / "ha cache.tsv"
+            cache.parent.mkdir(parents=True)
+            cache.write_text(
+                "light.kitchen\ton\tKitchen\nsensor.temperature\t21\tTemperature\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["bash", str(self.HA_API), "states"],
+                capture_output=True, text=True, env=self._env(cache), timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("light.kitchen", res.stdout)
+            self.assertIn("sensor.temperature", res.stdout)
+
+            res = subprocess.run(
+                ["bash", str(self.HA_API), "states", "--compact", "light"],
+                capture_output=True, text=True, env=self._env(cache), timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("light.kitchen", res.stdout)
+            self.assertNotIn("sensor.temperature", res.stdout)
+
+    def test_states_refreshes_cache_at_a_path_with_a_space(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ha api space ") as tmp:
+            root = Path(tmp)
+            bindir = self._fake_curl_bin(root)
+            cache = root / "cache dir" / "ha cache.tsv"
+            cache.parent.mkdir(parents=True)
+            res = subprocess.run(
+                ["bash", str(self.HA_API), "states"],
+                capture_output=True, text=True,
+                env=self._env(cache, bindir), timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("light.kitchen", res.stdout)
+            self.assertTrue(cache.is_file())
+            self.assertIn("light.kitchen", cache.read_text(encoding="utf-8"))
+
+    def test_parallel_states_refreshes_do_not_clobber_each_other(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ha-api-par-") as tmp:
+            root = Path(tmp)
+            bindir = self._fake_curl_bin(root)
+            cache = root / "ha_entity_cache.tsv"
+            env = self._env(cache, bindir)
+            procs = [
+                subprocess.Popen(
+                    ["bash", str(self.HA_API), "states"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, env=env,
+                )
+                for _ in range(2)
+            ]
+            for proc in procs:
+                out, err = proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertIn("light.kitchen", out)
+            self.assertTrue(cache.is_file())
+            self.assertIn("light.kitchen", cache.read_text(encoding="utf-8"))
+            # No unique temp file from either refresh is left behind.
+            leftovers = [p.name for p in root.iterdir() if p.name != cache.name and p.is_file()]
+            self.assertEqual(leftovers, [])
 
 
 class TestSecretFields(unittest.TestCase):

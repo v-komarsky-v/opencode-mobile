@@ -50,9 +50,15 @@ refresh_cache_if_needed() {
 
     local age=$((now - mtime))
     if [ ! -f "${CACHE_FILE}" ] || [ "${age}" -ge "${CACHE_TTL_SEC}" ] || [ "${1:-}" = "--force" ]; then
-        auth_curl "${API_BASE}/states" | jq -r '
+        local tmp_file
+        tmp_file=$(mktemp "${CACHE_FILE}.XXXXXX" 2>/dev/null) || return 0
+        if auth_curl "${API_BASE}/states" | jq -r '
             .[] | "\(.entity_id)\t\(.state)\t\(.attributes.friendly_name // "")"
-        ' 2>/dev/null > "${CACHE_FILE}.tmp" && mv -f "${CACHE_FILE}.tmp" "${CACHE_FILE}" || true
+        ' 2>/dev/null > "${tmp_file}"; then
+            mv -f "${tmp_file}" "${CACHE_FILE}"
+        else
+            rm -f "${tmp_file}"
+        fi
     fi
 }
 
@@ -149,22 +155,32 @@ case "${CMD}" in
         refresh_cache_if_needed
 
         if [ -f "${CACHE_FILE}" ]; then
-            DATA_SRC="cat ${CACHE_FILE}"
-        else
-            DATA_SRC="auth_curl ${API_BASE}/states | jq -r '.[] | \"\(.entity_id)\t\(.state)\t\(.attributes.friendly_name // \"\")\"'"
-        fi
-
-        if [ "${COMPACT_MODE}" -eq 1 ]; then
-            if [ -n "${FILTER}" ]; then
-                eval "${DATA_SRC}" | awk -F'\t' -v f="${FILTER}" '$1 ~ f || $3 ~ f { printf "%-40s %s\n", $1, $2 }'
+            if [ "${COMPACT_MODE}" -eq 1 ]; then
+                if [ -n "${FILTER}" ]; then
+                    cat "${CACHE_FILE}" | awk -F'\t' -v f="${FILTER}" '$1 ~ f || $3 ~ f { printf "%-40s %s\n", $1, $2 }'
+                else
+                    cat "${CACHE_FILE}" | awk -F'\t' '{ printf "%-40s %s\n", $1, $2 }'
+                fi
             else
-                eval "${DATA_SRC}" | awk -F'\t' '{ printf "%-40s %s\n", $1, $2 }'
+                if [ -n "${FILTER}" ]; then
+                    cat "${CACHE_FILE}" | awk -F'\t' -v f="${FILTER}" '$1 ~ f || $3 ~ f' | format_tsv
+                else
+                    cat "${CACHE_FILE}" | format_tsv
+                fi
             fi
         else
-            if [ -n "${FILTER}" ]; then
-                eval "${DATA_SRC}" | awk -F'\t' -v f="${FILTER}" '$1 ~ f || $3 ~ f' | format_tsv
+            if [ "${COMPACT_MODE}" -eq 1 ]; then
+                if [ -n "${FILTER}" ]; then
+                    auth_curl "${API_BASE}/states" | jq -r '.[] | "\(.entity_id)\t\(.state)\t\(.attributes.friendly_name // "")"' | awk -F'\t' -v f="${FILTER}" '$1 ~ f || $3 ~ f { printf "%-40s %s\n", $1, $2 }'
+                else
+                    auth_curl "${API_BASE}/states" | jq -r '.[] | "\(.entity_id)\t\(.state)\t\(.attributes.friendly_name // "")"' | awk -F'\t' '{ printf "%-40s %s\n", $1, $2 }'
+                fi
             else
-                eval "${DATA_SRC}" | format_tsv
+                if [ -n "${FILTER}" ]; then
+                    auth_curl "${API_BASE}/states" | jq -r '.[] | "\(.entity_id)\t\(.state)\t\(.attributes.friendly_name // "")"' | awk -F'\t' -v f="${FILTER}" '$1 ~ f || $3 ~ f' | format_tsv
+                else
+                    auth_curl "${API_BASE}/states" | jq -r '.[] | "\(.entity_id)\t\(.state)\t\(.attributes.friendly_name // "")"' | format_tsv
+                fi
             fi
         fi
         ;;

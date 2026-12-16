@@ -230,6 +230,87 @@ def _compute_asset_version() -> str:
     return h.hexdigest()[:10]
 
 
+# Only the HA Supervisor ingress proxy (``172.30.32.2`` on the hassio add-on
+# network) may talk to this server, plus loopback for local health checks and
+# the aiohttp test client.  The server binds ``0.0.0.0`` so that ingress can
+# reach it, which would otherwise let any other add-on container on that
+# network drive the agent (with ``SUPERVISOR_TOKEN``) unauthenticated.
+ALLOWED_REMOTE_ADDRS = frozenset({"172.30.32.2", "127.0.0.1", "::1"})
+ALLOWED_INGRESS_REMOTES = ALLOWED_REMOTE_ADDRS
+ALLOWED_REMOTE_IPS = ALLOWED_REMOTE_ADDRS
+
+
+def _is_allowed_remote(remote: str | None) -> bool:
+    return remote in ALLOWED_REMOTE_ADDRS
+
+
+is_allowed_remote = _is_allowed_remote
+
+
+@web.middleware
+async def _ingress_source_middleware(
+    request: web.Request,
+    handler: Any,
+) -> web.StreamResponse:
+    if not _is_allowed_remote(request.remote):
+        logger.warning("Rejected request from non-ingress remote %s", request.remote)
+        return web.Response(status=403, text="Forbidden\n", content_type="text/plain")
+    return await handler(request)
+
+
+_ingress_guard_middleware = _ingress_source_middleware
+ingress_source_middleware = _ingress_source_middleware
+
+# Command types that can block for tens of seconds (transcription, a local CLI
+# info command, provider-auth mutations, an ACP restart).  Running them inline
+# would freeze every other command on the same WebSocket (Stop, model switch,
+# sync, delete), so ``handle_ws`` runs them as tracked background tasks.
+SLOW_WS_COMMANDS = frozenset(
+    {
+        "transcribe",
+        "run_local_command",
+        "auth_import",
+        "auth_login_key",
+        "auth_logout",
+        "restart_acp",
+    }
+)
+BACKGROUND_WS_COMMANDS = SLOW_WS_COMMANDS
+
+AUTH_WS_COMMANDS = frozenset({"auth_import", "auth_login_key", "auth_logout"})
+
+# The only request headers the ttyd terminal proxy forwards upstream.  An
+# allowlist (not a blocklist) keeps HA ingress credentials — ``Cookie``,
+# ``Authorization``, ``X-Remote-User-*``, ``X-Ingress-*`` — away from ttyd.
+TERMINAL_FORWARD_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-language",
+        "cache-control",
+        "connection",
+        "content-type",
+        "if-modified-since",
+        "if-none-match",
+        "referer",
+        "sec-websocket-extensions",
+        "sec-websocket-key",
+        "sec-websocket-protocol",
+        "sec-websocket-version",
+        "upgrade",
+    }
+)
+
+
+def _terminal_forward_headers(headers: Any) -> dict[str, str]:
+    return {
+        k: v for k, v in headers.items() if k.lower() in TERMINAL_FORWARD_HEADERS
+    }
+
+
+_filter_terminal_forward_headers = _terminal_forward_headers
+terminal_forward_headers = _terminal_forward_headers
+
+
 @web.middleware
 async def _no_cache_static_middleware(
     request: web.Request,
@@ -257,11 +338,14 @@ def create_app(
 
     app = web.Application(
         client_max_size=20 * 1024 * 1024,
-        middlewares=[_no_cache_static_middleware],
+        middlewares=[_ingress_source_middleware, _no_cache_static_middleware],
     )
     asset_version = _compute_asset_version()
     app["acp"] = client
     app["auth"] = auth_mgr
+    # Serializes auth_* mutations across connections; other slow commands do
+    # not hold it.
+    app["auth_lock"] = asyncio.Lock()
     # ``None`` reads the add-on option (env fallback); an explicit "" stays
     # unconfigured.  Only the boolean is ever logged, never the key.
     resolved_key = _load_gemini_api_key() if gemini_api_key is None else gemini_api_key
@@ -365,6 +449,37 @@ def create_app(
 
         unsubscribe = client.subscribe(send_json)
 
+        # Slow commands run as tracked background tasks on this connection so
+        # they cannot freeze prompt/cancel/set_config/sync processing.
+        pending_tasks: set[asyncio.Task[Any]] = set()
+
+        async def _run_slow_command(data: dict[str, Any]) -> None:
+            try:
+                await _dispatch_ws_command(
+                    client,
+                    auth_mgr,
+                    broadcast_all,
+                    send_json,
+                    data,
+                    terminal_enabled=bool(terminal_upstream),
+                    gemini_api_key=app.get("gemini_api_key", ""),
+                    transcriber=app.get("transcriber"),
+                    auth_lock=app.get("auth_lock"),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - safety net; dispatch reports its own errors
+                logger.warning("Slow WS command %s failed: %s", data.get("type"), exc)
+                await send_json({"type": "error", "error": str(exc)})
+
+        def _slow_task_done(task: asyncio.Task[Any]) -> None:
+            pending_tasks.discard(task)
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("Slow WS command task failed: %s", exc)
+
         try:
             # Ensure ACP is connected and has an active session on first connect
             if not client.connected:
@@ -388,19 +503,30 @@ def create_app(
                     except json.JSONDecodeError:
                         await send_json({"type": "error", "error": "Invalid JSON message"})
                         continue
-                    await _dispatch_ws_command(
-                        client,
-                        auth_mgr,
-                        broadcast_all,
-                        send_json,
-                        data,
-                        terminal_enabled=bool(terminal_upstream),
-                        gemini_api_key=app.get("gemini_api_key", ""),
-                        transcriber=app.get("transcriber"),
-                    )
+                    if isinstance(data, dict) and data.get("type") in SLOW_WS_COMMANDS:
+                        task = asyncio.create_task(_run_slow_command(data))
+                        pending_tasks.add(task)
+                        task.add_done_callback(_slow_task_done)
+                    else:
+                        await _dispatch_ws_command(
+                            client,
+                            auth_mgr,
+                            broadcast_all,
+                            send_json,
+                            data,
+                            terminal_enabled=bool(terminal_upstream),
+                            gemini_api_key=app.get("gemini_api_key", ""),
+                            transcriber=app.get("transcriber"),
+                            auth_lock=app.get("auth_lock"),
+                        )
                 elif msg.type == WSMsgType.ERROR:
                     logger.warning("WebSocket closed with error: %s", ws.exception())
         finally:
+            for task in list(pending_tasks):
+                task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            pending_tasks.clear()
             unsubscribe()
             app["websockets"].discard(ws)
 
@@ -476,11 +602,7 @@ def create_app(
         # Standard HTTP request to ttyd
         try:
             body = await request.read()
-            fwd_headers = {
-                k: v
-                for k, v in request.headers.items()
-                if k.lower() not in ("host", "connection", "accept-encoding", "content-length")
-            }
+            fwd_headers = _terminal_forward_headers(request.headers)
             async with http_client.request(
                 request.method,
                 target_url,
@@ -583,8 +705,38 @@ async def _dispatch_ws_command(
     terminal_enabled: bool | None = None,
     gemini_api_key: str = "",
     transcriber: Any = None,
+    auth_lock: asyncio.Lock | None = None,
+    _auth_lock_held: bool = False,
 ) -> None:
     cmd = data.get("type")
+    if cmd in AUTH_WS_COMMANDS and not _auth_lock_held:
+        # Serialize credential-store mutations (import/login/logout) so
+        # concurrent tasks on different connections cannot race AuthManager.
+        # Other command types never take this lock.  Direct callers that pass
+        # no lock share one kept on the manager itself.
+        lock = auth_lock
+        if lock is None:
+            lock = getattr(auth_mgr, "_ws_auth_lock", None)
+            if lock is None:
+                lock = asyncio.Lock()
+                try:
+                    auth_mgr._ws_auth_lock = lock  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001 - a manager that refuses the attribute still gets this call's lock
+                    pass
+        async with lock:
+            await _dispatch_ws_command(
+                client,
+                auth_mgr,
+                broadcast_all,
+                send_json,
+                data,
+                terminal_enabled=terminal_enabled,
+                gemini_api_key=gemini_api_key,
+                transcriber=transcriber,
+                auth_lock=lock,
+                _auth_lock_held=True,
+            )
+        return
     try:
         if cmd == "sync":
             await send_json(
