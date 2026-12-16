@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "opencode-mobile" / "app"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+import aiohttp  # noqa: E402
 import server  # noqa: E402
 from server import (  # noqa: E402
     GeminiTranscribeError,
@@ -81,7 +82,10 @@ class FakeSession:
 
     def post(self, url, json=None, headers=None, timeout=None):
         self.calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
-        return self.responses.pop(0)
+        item = self.responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
 
 def gemini_payload(text):
@@ -160,6 +164,110 @@ class TestGeminiHttp(unittest.IsolatedAsyncioTestCase):
             await _gemini_transcribe(SECRET, AUDIO_B64, "audio/webm", session=session)
         self.assertIn("429", str(ctx.exception))
         self.assertEqual(len(session.calls), 1)
+
+    async def test_400_invalid_audio_is_terminal_single_call(self):
+        session = FakeSession(
+            [
+                FakeResp(
+                    400,
+                    {
+                        "error": {
+                            "code": 400,
+                            "message": "Invalid audio data: unsupported encoding",
+                            "status": "INVALID_ARGUMENT",
+                        }
+                    },
+                )
+            ]
+        )
+        with self.assertRaises(GeminiTranscribeError) as ctx:
+            await _gemini_transcribe(SECRET, AUDIO_B64, "audio/webm", session=session)
+        self.assertIn("400", str(ctx.exception))
+        self.assertEqual(len(session.calls), 1)
+
+    async def test_400_model_not_found_retries_once_with_fallback_model(self):
+        session = FakeSession(
+            [
+                FakeResp(
+                    400,
+                    {
+                        "error": {
+                            "code": 400,
+                            "message": (
+                                "models/gemini-transcribe-1 is not found for API "
+                                "version v1beta, or is not supported"
+                            ),
+                            "status": "INVALID_ARGUMENT",
+                            "details": [{"reason": "MODEL_NOT_FOUND"}],
+                        }
+                    },
+                ),
+                FakeResp(200, gemini_payload("via fallback")),
+            ]
+        )
+        text = await _gemini_transcribe(SECRET, AUDIO_B64, "audio/webm", session=session)
+        self.assertEqual(text, "via fallback")
+        self.assertEqual(len(session.calls), 2)
+        self.assertIn("gemini-3.5-transcribe", session.calls[1]["url"])
+
+    async def test_retry_uses_one_shrinking_overall_timeout_budget(self):
+        session = FakeSession(
+            [
+                FakeResp(
+                    404,
+                    {"error": {"code": 404, "message": "models/x is not found", "status": "NOT_FOUND"}},
+                ),
+                FakeResp(200, gemini_payload("via fallback")),
+            ]
+        )
+        text = await _gemini_transcribe(SECRET, AUDIO_B64, "audio/webm", session=session)
+        self.assertEqual(text, "via fallback")
+        self.assertEqual(server.GEMINI_TRANSCRIBE_TIMEOUT_SECONDS, 60)
+        totals = [call["timeout"].total for call in session.calls]
+        self.assertEqual(len(totals), 2)
+        self.assertGreater(totals[0], 59)
+        self.assertLessEqual(totals[0], 60)
+        self.assertLess(totals[1], totals[0])
+        self.assertGreater(totals[1], 0)
+
+    def test_remaining_timeout_helper_counts_down_to_the_deadline(self):
+        import time
+
+        helper = server._remaining_transcribe_timeout
+        first = helper(time.monotonic() + 30)
+        second = helper(time.monotonic() + 10)
+        self.assertAlmostEqual(first.total, 30, delta=1)
+        self.assertLess(second.total, first.total)
+        with self.assertRaises(GeminiTranscribeError):
+            helper(time.monotonic() - 1)
+
+    async def test_empty_candidate_200_after_retry_raises_bad_response(self):
+        session = FakeSession(
+            [
+                FakeResp(404, {"error": {"code": 404, "message": "not found"}}),
+                FakeResp(200, {"candidates": []}),
+            ]
+        )
+        with self.assertRaises(GeminiTranscribeError) as ctx:
+            await _gemini_transcribe(SECRET, AUDIO_B64, "audio/webm", session=session)
+        self.assertIn("bad response", str(ctx.exception))
+        self.assertEqual(len(session.calls), 2)
+        totals = [call["timeout"].total for call in session.calls]
+        self.assertLess(totals[1], totals[0])
+
+    async def test_network_error_after_retry_raises_network_error(self):
+        session = FakeSession(
+            [
+                FakeResp(404, {"error": {"code": 404, "message": "not found"}}),
+                aiohttp.ClientError("connection reset"),
+            ]
+        )
+        with self.assertRaises(GeminiTranscribeError) as ctx:
+            await _gemini_transcribe(SECRET, AUDIO_B64, "audio/webm", session=session)
+        self.assertIn("network error", str(ctx.exception))
+        self.assertEqual(len(session.calls), 2)
+        totals = [call["timeout"].total for call in session.calls]
+        self.assertLess(totals[1], totals[0])
 
 
 class TestTranscribeDispatch(unittest.IsolatedAsyncioTestCase):
@@ -255,6 +363,29 @@ class TestTranscribeDispatch(unittest.IsolatedAsyncioTestCase):
         wire = json.dumps(self.sent)
         self.assertNotIn(SECRET, wire)
         self.assertNotIn(AUDIO_B64, wire)
+
+    async def test_key_and_audio_bearing_reason_are_scrubbed_from_sent_error(self):
+        await self.dispatch(
+            {"type": "transcribe", "audio": AUDIO_B64, "mimeType": "audio/webm"},
+            transcriber=self.transcriber(
+                error=GeminiTranscribeError(f"upstream failed key={SECRET} audio={AUDIO_B64}")
+            ),
+        )
+        self.assertEqual([m["type"] for m in self.sent], ["error"])
+        wire = json.dumps(self.sent)
+        self.assertNotIn(SECRET, wire)
+        self.assertNotIn(AUDIO_B64, wire)
+        self.assertIn("***", self.sent[0]["error"])
+        self.assertEqual(self.sent[0].get("command"), "transcribe")
+
+    async def test_transcribe_error_carries_command_correlation(self):
+        await self.dispatch(
+            {"type": "transcribe", "audio": AUDIO_B64, "mimeType": "audio/webm"},
+            api_key="",
+            transcriber=self.transcriber(),
+        )
+        self.assertEqual(self.sent[0]["type"], "error")
+        self.assertEqual(self.sent[0].get("command"), "transcribe")
 
     async def test_create_app_wires_injected_transcriber_and_key(self):
         fake = self.transcriber()

@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +29,11 @@ STATIC_DIR = APP_DIR / "static"
 
 # Gemini speech-to-text (``x-goog-api-key`` header auth; the key never leaves
 # the add-on).  The preferred model is tried first and the previous generation
-# only when the preferred one answers 400/404 (unavailable).
+# only when the preferred one is unavailable (404, or a 400 that clearly says
+# the model is not found); any other 400 is terminal and never retried.
 GEMINI_TRANSCRIBE_MODELS = ("gemini-transcribe-1", "gemini-3.5-transcribe")
+# One overall deadline across both attempts, not a fresh budget per attempt.
+GEMINI_TRANSCRIBE_TIMEOUT_SECONDS = 60
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 ALLOWED_AUDIO_MIME_TYPES = frozenset(
     {
@@ -72,6 +76,67 @@ def _load_gemini_api_key(options_path: Path | None = None) -> str:
     return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
+def _gemini_error_texts(payload: Any) -> list[str]:
+    """Collect the human-readable strings from a Gemini error body.
+
+    Defensive and bounded: the body shape is not trusted, nothing here is
+    logged or echoed into an exception reason (callers match fixed needles
+    only), and the walk stops after a small number of strings/depth.
+    """
+    texts: list[str] = []
+    stack: list[tuple[Any, int]] = [(payload, 0)]
+    while stack and len(texts) < 24:
+        value, depth = stack.pop()
+        if isinstance(value, str):
+            texts.append(value)
+        elif depth < 5 and isinstance(value, dict):
+            stack.extend((item, depth + 1) for item in value.values())
+        elif depth < 5 and isinstance(value, (list, tuple)):
+            stack.extend((item, depth + 1) for item in value)
+    return texts
+
+
+def _is_model_unavailable_error(status: int, payload: Any) -> bool:
+    """True when the error clearly means "this model does not exist here"."""
+    if status == 404:
+        return True
+    if status != 400:
+        return False
+    haystack = " ".join(_gemini_error_texts(payload)).lower()
+    needles = (
+        "model_not_found",
+        "model not found",
+        "is not found for api version",
+        "not found for api version",
+        "is not supported",
+        "not supported for generatecontent",
+        "no longer available",
+        "model is unavailable",
+        "model unavailable",
+    )
+    return any(needle in haystack for needle in needles)
+
+
+async def _read_gemini_error_payload(resp: Any) -> Any:
+    """Best-effort error body; ``None`` when unreadable. Never raises."""
+    try:
+        return await resp.json()
+    except Exception:  # noqa: BLE001 - error body is advisory only
+        pass
+    try:
+        return {"message": (await resp.text())[:500]}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _remaining_transcribe_timeout(deadline: float) -> aiohttp.ClientTimeout:
+    """The aiohttp timeout for the budget left until ``deadline`` (monotonic)."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise GeminiTranscribeError("transcription timed out")
+    return aiohttp.ClientTimeout(total=remaining)
+
+
 def _extract_transcript(payload: Any) -> str:
     parts: list[str] = []
     try:
@@ -109,13 +174,18 @@ async def _gemini_transcribe(
         "generationConfig": {"audioTranscriptionConfig": {"mode": "SMART"}},
     }
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-    timeout = aiohttp.ClientTimeout(total=60)
     own_session = session is None
     if own_session:
-        session = aiohttp.ClientSession(timeout=timeout)
+        session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=GEMINI_TRANSCRIBE_TIMEOUT_SECONDS)
+        )
+    # One overall deadline: every attempt (including the fallback-model
+    # retry) is given only the budget that remains, never a fresh 60 s.
+    deadline = time.monotonic() + GEMINI_TRANSCRIBE_TIMEOUT_SECONDS
     try:
         for index, model in enumerate(GEMINI_TRANSCRIBE_MODELS):
             url = f"{GEMINI_API_BASE}/{model}:generateContent"
+            timeout = _remaining_transcribe_timeout(deadline)
             try:
                 async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
                     if resp.status == 200:
@@ -127,7 +197,9 @@ async def _gemini_transcribe(
                         if not text:
                             raise GeminiTranscribeError("bad response from Gemini")
                         return text
-                    if resp.status in (400, 404) and index < len(GEMINI_TRANSCRIBE_MODELS) - 1:
+                    if index < len(GEMINI_TRANSCRIBE_MODELS) - 1 and _is_model_unavailable_error(
+                        resp.status, await _read_gemini_error_payload(resp)
+                    ):
                         # Preferred model unavailable: retry once on the fallback.
                         continue
                     if resp.status == 429:
@@ -618,11 +690,14 @@ async def _dispatch_ws_command(
         elif cmd == "transcribe":
             # Voice transcription: validated here, transcribed server-side so
             # the Gemini key never reaches the browser.  Every failure is the
-            # plain WS `error` shape; the UI falls back to Web Speech on it.
+            # plain WS `error` shape, tagged with ``command`` so the client
+            # can tell a transcription failure from an unrelated error; the
+            # UI then arms its Web Speech fallback for the next tap.
             async def _transcribe_error(reason: str) -> None:
                 await send_json(
                     {
                         "type": "error",
+                        "command": "transcribe",
                         "error": (
                             f"Gemini transcription unavailable: {reason}; "
                             "using browser recognition"
@@ -671,8 +746,12 @@ async def _dispatch_ws_command(
                 text = await call(gemini_api_key, audio_b64, mime_type)
             except GeminiTranscribeError as exc:
                 reason = exc.reason
-                if gemini_api_key in reason:
+                # Defence in depth: a reason must never carry the key or the
+                # audio back to the client (or into any log derived from it).
+                if gemini_api_key and gemini_api_key in reason:
                     reason = reason.replace(gemini_api_key, "***")
+                if audio_b64 and audio_b64 in reason:
+                    reason = reason.replace(audio_b64, "***")
                 logger.warning("Transcription failed (%s)", type(exc).__name__)
                 await _transcribe_error(reason)
                 return
