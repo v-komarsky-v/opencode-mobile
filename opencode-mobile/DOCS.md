@@ -79,6 +79,15 @@ All options live under **Settings → Add-ons → OpenCode Mobile → Configurat
 | `permission_mode` | `list(ask\|allow)` | `ask` | Tool approval policy written into `opencode.json`. `ask` prompts for `edit` and `bash` (and allows read-only `webfetch`); `allow` runs edits and commands without asking. It is the *default* for new sessions — the mode can still be switched per conversation from the UI. |
 | `enable_ha_mcp` | `bool` | `true` | Registers Home Assistant's MCP server in `opencode.json` on every start. Turn it off to keep the agent away from your home entirely; servers you registered yourself are left alone. |
 | `enable_terminal_tab` | `bool` | `true` | Runs the internal `ttyd` terminal and shows **☰ → Terminal**. Disable it for a chat-only add-on. |
+| `gemini_api_key` | `str` | `""` | Optional Google AI Studio API key for Gemini voice transcription (see below). Empty means browser speech recognition only. |
+
+### Voice transcription (Gemini, with browser fallback)
+
+Tapping the microphone button records audio in the browser and sends it to the add-on, which transcribes it with Gemini speech-to-text (`gemini-transcribe-1` in SMART mode; if that model is unavailable, the add-on retries once with `gemini-3.5-transcribe`). The transcript is appended to the prompt field.
+
+To enable it, create a key in [Google AI Studio](https://aistudio.google.com/app/apikey) (**API keys**) and paste it into the `gemini_api_key` option above, then restart the add-on. A free tier exists (per-project limits, resetting at midnight Pacific). The key stays inside the add-on: it is read from the add-on options at startup, never sent to the browser and never logged, and it is used only for the transcription request.
+
+With no key configured, a quota/network failure, or a browser without `MediaRecorder`/`getUserMedia`, voice input automatically falls back to the browser's own Web Speech recognition (where supported).
 
 ### `opencode.json` is add-on-owned in part
 

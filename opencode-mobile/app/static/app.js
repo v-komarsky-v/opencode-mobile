@@ -133,6 +133,9 @@
     // Which `auth_*` command this client just sent, so the resulting broadcast
     // can be reported as "connected"/"disconnected" instead of silence.
     authAction: null,
+    // A `transcribe` request is in flight (recorded audio sent to the server);
+    // its WS `error` answer falls back to browser recognition.
+    pendingTranscribe: false,
     connectionError: "",
   };
 
@@ -828,7 +831,31 @@
         updateRunningUI();
         showBanner(msg.error || "Agent turn failed", { isError: true });
         break;
+      case "transcribe_result": {
+        state.pendingTranscribe = false;
+        const text = (msg.text || "").trim();
+        if (text) {
+          const existing = els.promptInput.value;
+          els.promptInput.value = existing
+            ? existing.replace(/\s+$/, "") + " " + text
+            : text;
+          autoResizeInput();
+          updateSendEnabled();
+          showToast("Transcribed with Gemini");
+        }
+        break;
+      }
       case "error":
+        if (state.pendingTranscribe) {
+          // The server could not transcribe (no key, quota, network): keep the
+          // error toast below, then restart listening via the browser path so
+          // the tap is never a dead end. Clear the flag first so a second
+          // error cannot fall back twice.
+          state.pendingTranscribe = false;
+          showToast(msg.error || "Error");
+          startBrowserVoice();
+          break;
+        }
         if (state.deletingSessionId) {
           state.deletingSessionId = null;
           clearDeleteConfirm();
@@ -2336,60 +2363,199 @@
   els.btnSend.addEventListener("click", submitPrompt);
   els.btnStop.addEventListener("click", () => sendWS({ type: "cancel" }));
 
-  // Voice input via the Web Speech API (Chrome/Edge; guarded where unsupported).
+  // Voice input: Gemini transcription first (MediaRecorder audio sent to the
+  // server, which holds the API key), Web Speech API as the automatic
+  // fallback whenever recording or transcription is unavailable.
   let voiceRec = null;
   let voiceBase = "";
   let voiceFinal = "";
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let mediaChunks = [];
+  let voiceStarting = false;
   function setVoiceActive(active) {
     if (!els.btnVoice) return;
     els.btnVoice.classList.toggle("voice-active", active);
     els.btnVoice.setAttribute("aria-pressed", active ? "true" : "false");
   }
+
+  function startBrowserVoice() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      showToast("Voice input is not supported in this browser");
+      return false;
+    }
+    if (voiceRec) {
+      try { voiceRec.stop(); } catch (e) { /* already stopped */ }
+      return true;
+    }
+    const rec = new SR();
+    rec.lang = navigator.language || "ru-RU";
+    rec.interimResults = true;
+    rec.continuous = false;
+    voiceBase = els.promptInput.value ? els.promptInput.value.replace(/\s+$/, "") + " " : "";
+    voiceFinal = "";
+    rec.onresult = (event) => {
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const r = event.results[i];
+        if (r.isFinal) voiceFinal += r[0].transcript;
+        else interim += r[0].transcript;
+      }
+      els.promptInput.value = voiceBase + voiceFinal + interim;
+      autoResizeInput();
+      updateSendEnabled();
+    };
+    rec.onerror = (event) => {
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        showToast("Microphone permission denied");
+      }
+    };
+    rec.onend = () => {
+      if (voiceRec === rec) voiceRec = null;
+      setVoiceActive(false);
+    };
+    voiceRec = rec;
+    try {
+      rec.start();
+      setVoiceActive(true);
+      return true;
+    } catch (e) {
+      voiceRec = null;
+      showToast("Voice input could not start");
+      return false;
+    }
+  }
+
+  function cleanupGeminiRecording() {
+    if (mediaStream) {
+      mediaStream.getTracks().forEach((track) => {
+        try { track.stop(); } catch (e) { /* already stopped */ }
+      });
+      mediaStream = null;
+    }
+    mediaRecorder = null;
+    mediaChunks = [];
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(reader.error || new Error("could not read recording"));
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const comma = result.indexOf(",");
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function finalizeGeminiRecording(rec) {
+    if (mediaRecorder !== rec) return;
+    const blob = new Blob(mediaChunks.slice(), { type: rec.mimeType || "audio/webm" });
+    cleanupGeminiRecording();
+    setVoiceActive(false);
+    if (!blob.size) {
+      startBrowserVoice();
+      return;
+    }
+    state.pendingTranscribe = true;
+    blobToBase64(blob)
+      .then((audio) => {
+        const sent = sendWS({
+          type: "transcribe",
+          audio,
+          mimeType: blob.type || "audio/webm",
+        });
+        if (!sent) {
+          state.pendingTranscribe = false;
+          startBrowserVoice();
+        }
+      })
+      .catch(() => {
+        state.pendingTranscribe = false;
+        startBrowserVoice();
+      });
+  }
+
+  function stopGeminiVoice() {
+    const rec = mediaRecorder;
+    if (!rec) return;
+    try {
+      if (rec.state !== "inactive") rec.stop();
+      else finalizeGeminiRecording(rec);
+    } catch (e) {
+      finalizeGeminiRecording(rec);
+    }
+  }
+
+  async function startGeminiVoice() {
+    if (voiceStarting) return true;
+    if (
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      return false;
+    }
+    voiceStarting = true;
+    try {
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (e) {
+        return false;
+      }
+      try {
+        const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+          ? "audio/webm;codecs=opus"
+          : undefined;
+        const rec = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+        mediaStream = stream;
+        mediaRecorder = rec;
+        mediaChunks = [];
+        rec.ondataavailable = (event) => {
+          if (event.data && event.data.size) mediaChunks.push(event.data);
+        };
+        rec.onerror = () => {
+          if (mediaRecorder !== rec) return;
+          cleanupGeminiRecording();
+          setVoiceActive(false);
+          startBrowserVoice();
+        };
+        rec.onstop = () => finalizeGeminiRecording(rec);
+        rec.start();
+        setVoiceActive(true);
+        showToast("Listening — tap again to finish");
+        return true;
+      } catch (e) {
+        cleanupGeminiRecording();
+        return false;
+      }
+    } finally {
+      voiceStarting = false;
+    }
+  }
+
   if (els.btnVoice) {
     els.btnVoice.addEventListener("click", () => {
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR) {
-        showToast("Voice input is not supported in this browser");
-        return;
-      }
       if (voiceRec) {
         try { voiceRec.stop(); } catch (e) { /* already stopped */ }
         return;
       }
-      const rec = new SR();
-      rec.lang = navigator.language || "ru-RU";
-      rec.interimResults = true;
-      rec.continuous = false;
-      voiceBase = els.promptInput.value ? els.promptInput.value.replace(/\s+$/, "") + " " : "";
-      voiceFinal = "";
-      rec.onresult = (event) => {
-        let interim = "";
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const r = event.results[i];
-          if (r.isFinal) voiceFinal += r[0].transcript;
-          else interim += r[0].transcript;
-        }
-        els.promptInput.value = voiceBase + voiceFinal + interim;
-        autoResizeInput();
-        updateSendEnabled();
-      };
-      rec.onerror = (event) => {
-        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-          showToast("Microphone permission denied");
-        }
-      };
-      rec.onend = () => {
-        if (voiceRec === rec) voiceRec = null;
-        setVoiceActive(false);
-      };
-      voiceRec = rec;
-      try {
-        rec.start();
-        setVoiceActive(true);
-      } catch (e) {
-        voiceRec = null;
-        showToast("Voice input could not start");
+      if (mediaRecorder) {
+        stopGeminiVoice();
+        return;
       }
+      if (state.pendingTranscribe || voiceStarting) return;
+      startGeminiVoice()
+        .then((started) => {
+          if (!started) startBrowserVoice();
+        })
+        .catch(() => startBrowserVoice());
     });
   }
 

@@ -117,7 +117,7 @@ class TestAddonPackaging(unittest.TestCase):
         cfg = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(cfg["slug"], "opencode_mobile")
         self.assertEqual(cfg["name"], "OpenCode Mobile")
-        self.assertEqual(cfg["version"], "0.1.1")
+        self.assertEqual(cfg["version"], "0.1.2")
         self.assertEqual(cfg["image"], "ghcr.io/v-komarsky-v/opencode-mobile-{arch}")
         self.assertEqual(cfg["ingress_port"], 7681)
         self.assertEqual(cfg["panel_title"], "OpenCode")
@@ -229,11 +229,21 @@ class TestAddonPackaging(unittest.TestCase):
         self.assertIn('navigator.language || "ru-RU"', js)
         self.assertIn("interimResults = true", js)
         self.assertIn("Voice input is not supported in this browser", js)
+        # Gemini path first: MediaRecorder audio is sent to the server, which
+        # holds the key; Web Speech remains the fallback (`startBrowserVoice`).
+        self.assertIn("function startBrowserVoice(", js)
+        self.assertIn("getUserMedia", js)
+        self.assertIn("MediaRecorder", js)
+        self.assertIn("audio/webm;codecs=opus", js)
+        self.assertIn('type: "transcribe"', js)
+        self.assertIn('case "transcribe_result":', js)
 
     def test_frontend_has_no_donor_vocabulary(self) -> None:
+        # "gemini"/"google" left this list in 0.1.2: Gemini is the intentional
+        # transcription engine name in the UI now, not donor vocabulary.
         for name in ("index.html", "app.js", "style.css"):
             text = (ADDON / "app/static" / name).read_text(encoding="utf-8").lower()
-            for word in ("antigravity", "agy", "turbo", "gemini", "google"):
+            for word in ("antigravity", "agy", "turbo"):
                 self.assertNotIn(word, text, f"{name} still says {word!r}")
 
     def test_info_modal_offers_only_supported_commands(self) -> None:
@@ -594,6 +604,116 @@ class TestFrontendSessionResetAndUsage(unittest.TestCase):
             results["afterTerminalSync"],
             {"terminalEnabled": False, "buttonHidden": True, "terminalHidden": True},
         )
+
+
+_TRANSCRIBE_HANDLER_HARNESS = r"""
+const vm = require("vm");
+const fnSrc = __FN__;
+const noop = () => {};
+function makeEl() {
+  const names = new Set();
+  return {
+    children: [], className: "", textContent: "", value: "",
+    classList: {
+      add: (n) => names.add(n), remove: (n) => names.delete(n),
+      contains: (n) => names.has(n),
+      toggle: (n, force) => { if (force === undefined ? !names.has(n) : force) names.add(n); else names.delete(n); },
+    },
+    appendChild(c) { this.children.push(c); return c; },
+    append(...cs) { this.children.push(...cs); },
+  };
+}
+const els = {
+  chatTitle: makeEl(), agentVersion: makeEl(), btnOpenTerminal: makeEl(),
+  terminalView: makeEl(), promptInput: makeEl(), messagesScroll: makeEl(),
+};
+const state = {
+  wsConnected: true, sessionId: null, isRunning: false, timeline: [],
+  queuedPrompts: [], backgroundActivities: [], pendingPermissions: [],
+  deletingSessionId: null, loadingOlderHistory: false, authAction: null,
+  pendingTranscribe: false,
+};
+const calls = { autoResize: 0, updateSend: 0, browserVoice: 0, toasts: [] };
+function sendWS() { return true; }
+const ctx = {
+  els, state, sendWS,
+  document: { createElement: () => makeEl() },
+  setConnStatus: noop, refreshBanner: noop, setAuth: noop, showBanner: noop,
+  appendTimelineText: noop, upsertToolCall: noop, upsertPlan: noop,
+  renderPermissions: noop, scrollToBottom: noop, updateBackgroundRunningBadge: noop,
+  closeAuthModal: noop, showAuthError: noop, clearDeleteConfirm: noop,
+  renderControls: noop, renderUsage: noop, renderTimeline: noop,
+  renderQueue: noop, renderBackgroundActivities: noop, renderSessions: noop,
+  updateRunningUI: noop, clearSessionRowStates: noop, renderLocalCommandResult: noop,
+  applyStateSync: noop, isAuthModalOpen: () => false,
+  providerHasConnections: () => false,
+  showToast: (m) => calls.toasts.push(m),
+  autoResizeInput: () => { calls.autoResize += 1; },
+  updateSendEnabled: () => { calls.updateSend += 1; },
+  startBrowserVoice: () => { calls.browserVoice += 1; return true; },
+};
+vm.createContext(ctx);
+const api = vm.runInContext(fnSrc + "\n;({ handleServerEvent });", ctx);
+
+// (a) A Gemini result appends to the existing prompt text with a space.
+els.promptInput.value = "hello";
+state.pendingTranscribe = true;
+api.handleServerEvent({ type: "transcribe_result", text: "brave world", engine: "gemini" });
+const afterResult = {
+  value: els.promptInput.value, pending: state.pendingTranscribe,
+  autoResize: calls.autoResize, updateSend: calls.updateSend,
+  toasts: calls.toasts.slice(),
+};
+
+// (b) A transcription error falls back to browser recognition exactly once.
+calls.toasts.length = 0;
+state.pendingTranscribe = true;
+api.handleServerEvent({ type: "error",
+  error: "Gemini transcription unavailable: quota; using browser recognition" });
+const afterError = {
+  pending: state.pendingTranscribe, browserVoice: calls.browserVoice,
+  toasts: calls.toasts.slice(),
+};
+
+// (c) An unrelated error (no pending transcription) does not start the browser path.
+api.handleServerEvent({ type: "error", error: "something else" });
+const afterOther = { browserVoice: calls.browserVoice };
+
+console.log(JSON.stringify({ afterResult, afterError, afterOther }));
+"""
+
+
+class TestFrontendGeminiTranscribeHandler(unittest.TestCase):
+    """`transcribe_result` / transcription-error handling, run in Node.
+
+    The real `handleServerEvent` runs against stubs; the MediaRecorder
+    recording start itself is covered by the source assertions in
+    `test_frontend_voice_input`.
+    """
+
+    def _run(self) -> dict:
+        source = (ADDON / "app/static/app.js").read_text(encoding="utf-8")
+        fn_src = _slice_js_function(
+            source, "function handleServerEvent(", "\n  function applyStateSync"
+        )
+        script = _TRANSCRIBE_HANDLER_HARNESS.replace("__FN__", json.dumps(fn_src))
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_result_appends_to_existing_prompt_text(self) -> None:
+        results = self._run()
+        self.assertEqual(results["afterResult"]["value"], "hello brave world")
+        self.assertFalse(results["afterResult"]["pending"])
+        self.assertEqual(results["afterResult"]["autoResize"], 1)
+        self.assertEqual(results["afterResult"]["updateSend"], 1)
+        self.assertIn("Transcribed with Gemini", results["afterResult"]["toasts"])
+
+    def test_transcription_error_falls_back_to_browser_voice_once(self) -> None:
+        results = self._run()
+        self.assertFalse(results["afterError"]["pending"])
+        self.assertEqual(results["afterError"]["browserVoice"], 1)
+        self.assertEqual(results["afterOther"]["browserVoice"], 1)
 
 
 class TestContInitAuthSummary(unittest.TestCase):
