@@ -117,7 +117,7 @@ class TestAddonPackaging(unittest.TestCase):
         cfg = yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(cfg["slug"], "opencode_mobile")
         self.assertEqual(cfg["name"], "OpenCode Mobile")
-        self.assertEqual(cfg["version"], "0.1.0")
+        self.assertEqual(cfg["version"], "0.1.1")
         self.assertEqual(cfg["image"], "ghcr.io/v-komarsky-v/opencode-mobile-{arch}")
         self.assertEqual(cfg["ingress_port"], 7681)
         self.assertEqual(cfg["panel_title"], "OpenCode")

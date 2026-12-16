@@ -2,7 +2,13 @@
 
 All notable changes to **OpenCode Mobile for Home Assistant** are documented in this file.
 
-Version numbering starts at `0.1.0` for the OpenCode backend. Licensed under MIT — see LICENSE.
+Licensed under MIT — see LICENSE.
+
+## 0.1.1
+
+- **Voice input in the composer**: a microphone button records via the Web Speech API and fills the prompt field (Chrome/Edge and Android Chrome; other browsers show a clear unsupported notice).
+- **OpenCode branding**: the add-on icon and logo now use the official OpenCode mark.
+- **Documented memory budget**: measured ACP RSS recorded from the acceptance run (172 MB main process, ~430 MB across all three).
 
 ## 0.1.0
 

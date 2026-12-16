@@ -1,5 +1,5 @@
 name: OpenCode Mobile
-version: "0.1.0"
+version: "0.1.1"
 slug: opencode_mobile
 url: "https://github.com/v-komarsky-v/opencode-mobile"
 image: "ghcr.io/v-komarsky-v/opencode-mobile-{arch}"
