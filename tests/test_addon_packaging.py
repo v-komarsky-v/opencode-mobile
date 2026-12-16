@@ -237,13 +237,19 @@ class TestAddonPackaging(unittest.TestCase):
         self.assertIn("audio/webm;codecs=opus", js)
         self.assertIn('type: "transcribe"', js)
         self.assertIn('case "transcribe_result":', js)
+        # Browser fallback is armed for the next real tap, never started from
+        # async failure paths.
+        self.assertIn("browserVoiceArmed", js)
+        self.assertIn("tap the mic again for browser dictation", js)
+        self.assertIn("Transcribing…", js)
 
     def test_frontend_has_no_donor_vocabulary(self) -> None:
-        # "gemini"/"google" left this list in 0.1.2: Gemini is the intentional
-        # transcription engine name in the UI now, not donor vocabulary.
+        # Only "gemini" (the intentional transcription engine name in the UI)
+        # is exempt; "google" stays banned — there is no such word in the
+        # static assets.
         for name in ("index.html", "app.js", "style.css"):
             text = (ADDON / "app/static" / name).read_text(encoding="utf-8").lower()
-            for word in ("antigravity", "agy", "turbo"):
+            for word in ("antigravity", "agy", "turbo", "google"):
                 self.assertNotIn(word, text, f"{name} still says {word!r}")
 
     def test_info_modal_offers_only_supported_commands(self) -> None:
@@ -631,9 +637,9 @@ const state = {
   wsConnected: true, sessionId: null, isRunning: false, timeline: [],
   queuedPrompts: [], backgroundActivities: [], pendingPermissions: [],
   deletingSessionId: null, loadingOlderHistory: false, authAction: null,
-  pendingTranscribe: false,
+  pendingTranscribe: false, browserVoiceArmed: false, transcribeTimer: null,
 };
-const calls = { autoResize: 0, updateSend: 0, browserVoice: 0, toasts: [] };
+const calls = { autoResize: 0, updateSend: 0, browserVoice: 0, toasts: [], armed: 0, clearedPending: 0 };
 function sendWS() { return true; }
 const ctx = {
   els, state, sendWS,
@@ -651,44 +657,88 @@ const ctx = {
   autoResizeInput: () => { calls.autoResize += 1; },
   updateSendEnabled: () => { calls.updateSend += 1; },
   startBrowserVoice: () => { calls.browserVoice += 1; return true; },
+  clearPendingTranscribe: () => {
+    calls.clearedPending += 1;
+    state.pendingTranscribe = false;
+    state.transcribeTimer = null;
+  },
+  armBrowserVoiceFallback: (msg) => {
+    calls.armed += 1;
+    state.browserVoiceArmed = true;
+    calls.toasts.push(msg || "Gemini unavailable — tap the mic again for browser dictation");
+  },
 };
 vm.createContext(ctx);
 const api = vm.runInContext(fnSrc + "\n;({ handleServerEvent });", ctx);
 
-// (a) A Gemini result appends to the existing prompt text with a space.
+// (a) A Gemini result appends to the existing prompt text with a space and
+// clears both the pending flag and any armed browser fallback.
 els.promptInput.value = "hello";
 state.pendingTranscribe = true;
+state.browserVoiceArmed = true;
 api.handleServerEvent({ type: "transcribe_result", text: "brave world", engine: "gemini" });
 const afterResult = {
   value: els.promptInput.value, pending: state.pendingTranscribe,
+  armed: state.browserVoiceArmed, browserVoice: calls.browserVoice,
   autoResize: calls.autoResize, updateSend: calls.updateSend,
   toasts: calls.toasts.slice(),
 };
 
-// (b) A transcription error falls back to browser recognition exactly once.
+// (b) A transcription error arms the browser fallback for the next real tap;
+// it must NOT start browser recognition from this async event.
 calls.toasts.length = 0;
 state.pendingTranscribe = true;
-api.handleServerEvent({ type: "error",
+state.browserVoiceArmed = false;
+const armedBefore = calls.armed;
+api.handleServerEvent({ type: "error", command: "transcribe",
   error: "Gemini transcription unavailable: quota; using browser recognition" });
 const afterError = {
-  pending: state.pendingTranscribe, browserVoice: calls.browserVoice,
+  pending: state.pendingTranscribe, armed: state.browserVoiceArmed,
+  armedCalls: calls.armed - armedBefore, browserVoice: calls.browserVoice,
   toasts: calls.toasts.slice(),
 };
 
-// (c) An unrelated error (no pending transcription) does not start the browser path.
+// (c) An unrelated error while a transcription is pending reaches the normal
+// error handling and does not consume or cancel the pending transcription.
+calls.toasts.length = 0;
+state.pendingTranscribe = true;
+state.browserVoiceArmed = false;
+state.deletingSessionId = "sess-1";
 api.handleServerEvent({ type: "error", error: "something else" });
-const afterOther = { browserVoice: calls.browserVoice };
+const afterUnrelatedWhilePending = {
+  pending: state.pendingTranscribe, armed: state.browserVoiceArmed,
+  browserVoice: calls.browserVoice, deletingSessionId: state.deletingSessionId,
+  toasts: calls.toasts.slice(),
+};
 
-console.log(JSON.stringify({ afterResult, afterError, afterOther }));
+// (d) A late transcription error arriving after the client timer already
+// fired (pending cleared, fallback armed) is not consumed again: it reaches
+// normal error handling and starts nothing.
+calls.toasts.length = 0;
+state.pendingTranscribe = false;
+state.browserVoiceArmed = true;
+state.deletingSessionId = "sess-2";
+const armedBeforeLate = calls.armed;
+api.handleServerEvent({ type: "error", command: "transcribe",
+  error: "Gemini transcription unavailable: quota; using browser recognition" });
+const afterLateError = {
+  pending: state.pendingTranscribe, armed: state.browserVoiceArmed,
+  armedCalls: calls.armed - armedBeforeLate, browserVoice: calls.browserVoice,
+  deletingSessionId: state.deletingSessionId,
+  toasts: calls.toasts.slice(),
+};
+
+console.log(JSON.stringify({ afterResult, afterError, afterUnrelatedWhilePending, afterLateError }));
 """
 
 
 class TestFrontendGeminiTranscribeHandler(unittest.TestCase):
     """`transcribe_result` / transcription-error handling, run in Node.
 
-    The real `handleServerEvent` runs against stubs; the MediaRecorder
-    recording start itself is covered by the source assertions in
-    `test_frontend_voice_input`.
+    The real `handleServerEvent` runs against stubs: a transcription failure
+    arms the browser fallback for the next tap instead of starting it from
+    the async WS event, and unrelated errors are never consumed by a pending
+    transcription.
     """
 
     def _run(self) -> dict:
@@ -705,15 +755,525 @@ class TestFrontendGeminiTranscribeHandler(unittest.TestCase):
         results = self._run()
         self.assertEqual(results["afterResult"]["value"], "hello brave world")
         self.assertFalse(results["afterResult"]["pending"])
+        self.assertFalse(results["afterResult"]["armed"])
+        self.assertEqual(results["afterResult"]["browserVoice"], 0)
         self.assertEqual(results["afterResult"]["autoResize"], 1)
         self.assertEqual(results["afterResult"]["updateSend"], 1)
         self.assertIn("Transcribed with Gemini", results["afterResult"]["toasts"])
 
-    def test_transcription_error_falls_back_to_browser_voice_once(self) -> None:
+    def test_transcription_error_arms_fallback_without_starting_browser_voice(self) -> None:
         results = self._run()
         self.assertFalse(results["afterError"]["pending"])
-        self.assertEqual(results["afterError"]["browserVoice"], 1)
-        self.assertEqual(results["afterOther"]["browserVoice"], 1)
+        self.assertTrue(results["afterError"]["armed"])
+        self.assertEqual(results["afterError"]["armedCalls"], 1)
+        self.assertEqual(results["afterError"]["browserVoice"], 0)
+        self.assertTrue(
+            any("tap the mic again" in t for t in results["afterError"]["toasts"]),
+            results["afterError"]["toasts"],
+        )
+
+    def test_unrelated_error_while_pending_reaches_normal_handling(self) -> None:
+        results = self._run()
+        late = results["afterUnrelatedWhilePending"]
+        self.assertTrue(late["pending"])  # transcription still in flight
+        self.assertFalse(late["armed"])
+        self.assertEqual(late["browserVoice"], 0)
+        self.assertIsNone(late["deletingSessionId"])  # normal error path ran
+        self.assertIn("something else", late["toasts"])
+
+    def test_late_transcription_error_after_timeout_is_not_consumed(self) -> None:
+        results = self._run()
+        late = results["afterLateError"]
+        self.assertFalse(late["pending"])
+        self.assertTrue(late["armed"])  # armed by the timer, unchanged
+        self.assertEqual(late["armedCalls"], 0)
+        self.assertEqual(late["browserVoice"], 0)
+        self.assertIsNone(late["deletingSessionId"])  # fell through to normal handling
+
+
+_VOICE_HARNESS_PREFIX = r"""
+const toasts = [];
+const sentWS = [];
+const capturedTimers = [];
+let sendWSResult = true;
+function sendWS(payload) { sentWS.push(payload); return sendWSResult; }
+function showToast(msg) { toasts.push(msg); }
+let autoResizeCalls = 0;
+let updateSendCalls = 0;
+function autoResizeInput() { autoResizeCalls += 1; }
+function updateSendEnabled() { updateSendCalls += 1; }
+function setTimeout(cb, ms) {
+  const timer = { id: capturedTimers.length + 1, cb, ms, cleared: false };
+  capturedTimers.push(timer);
+  return timer.id;
+}
+function clearTimeout(id) {
+  const timer = capturedTimers.find((t) => t.id === id);
+  if (timer) timer.cleared = true;
+}
+class FakeWebSocket {
+  constructor(url) {
+    this.url = url; this.readyState = 0; this.listeners = {}; this.sent = [];
+    FakeWebSocket.instances.push(this);
+  }
+  addEventListener(ev, fn) { this.listeners[ev] = fn; }
+  send(data) { this.sent.push(data); }
+  close() { if (this.listeners.close) this.listeners.close(); }
+}
+FakeWebSocket.OPEN = 1;
+FakeWebSocket.CONNECTING = 0;
+FakeWebSocket.instances = [];
+const WebSocket = FakeWebSocket;
+let reconnectScheduled = 0;
+function scheduleReconnect() { reconnectScheduled += 1; }
+const connStatuses = [];
+function setConnStatus(mode) { connStatuses.push(mode); }
+function getWebSocketURL() { return "ws://test/ws"; }
+const state = {
+  ws: null, wsConnected: true, acpConnected: true, reconnectAttempt: 0,
+  pendingTranscribe: false, browserVoiceArmed: false, transcribeTimer: null,
+};
+let gumMode = "ok";
+let gumCalls = 0;
+let lastStream = null;
+let gumDeferred = null;
+function makeStream() {
+  const track = { stopped: false, stop() { this.stopped = true; } };
+  const stream = { tracks: [track], getTracks() { return this.tracks; } };
+  lastStream = stream;
+  return stream;
+}
+function makeDeferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return { promise, resolve };
+}
+const navigator = {
+  language: "en-US",
+  mediaDevices: {
+    getUserMedia: async () => {
+      gumCalls += 1;
+      if (gumMode === "reject") throw new Error("denied");
+      if (gumMode === "pending") return gumDeferred.promise;
+      return makeStream();
+    },
+  },
+};
+const originalMediaDevices = navigator.mediaDevices;
+let srStarts = 0;
+let srStops = 0;
+const srInstances = [];
+class FakeSR {
+  constructor() { srInstances.push(this); }
+  start() { srStarts += 1; }
+  stop() { srStops += 1; if (this.onend) this.onend(); }
+}
+const window = { SpeechRecognition: FakeSR, webkitSpeechRecognition: undefined };
+class FakeMediaRecorder {
+  constructor(stream, opts) {
+    this.stream = stream;
+    this.mimeType = (opts && opts.mimeType) || "audio/webm";
+    this.state = "inactive";
+    this.ondataavailable = null; this.onerror = null; this.onstop = null;
+    FakeMediaRecorder.instances.push(this);
+    if (FakeMediaRecorder.mode === "throw") throw new Error("constructor boom");
+  }
+  static isTypeSupported() { return true; }
+  start() { this.state = "recording"; }
+  stop() { this.state = "inactive"; if (this.onstop) this.onstop(); }
+  emitData(data) { if (this.ondataavailable) this.ondataavailable({ data }); }
+}
+FakeMediaRecorder.mode = "ok";
+FakeMediaRecorder.instances = [];
+const MediaRecorder = FakeMediaRecorder;
+let fileReaderMode = "ok";
+class FakeFileReader {
+  readAsDataURL(blob) {
+    this.result = "data:" + (blob.type || "audio/webm") + ";base64,QUJD";
+    if (fileReaderMode === "error") {
+      this.error = new Error("read fail");
+      if (this.onerror) this.onerror();
+    } else if (this.onload) this.onload();
+  }
+}
+const FileReader = FakeFileReader;
+function makeBtnVoice() {
+  const names = new Set();
+  return {
+    title: "Voice input", attrs: {}, listeners: {}, _names: names,
+    classList: {
+      add: (n) => names.add(n),
+      remove: (n) => names.delete(n),
+      contains: (n) => names.has(n),
+      toggle: (n, force) => {
+        if (force === undefined ? !names.has(n) : force) names.add(n);
+        else names.delete(n);
+      },
+    },
+    setAttribute(k, v) { this.attrs[k] = v; },
+    getAttribute(k) { return this.attrs[k]; },
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+  };
+}
+const els = { btnVoice: makeBtnVoice(), promptInput: { value: "" } };
+function clickVoice() { els.btnVoice.listeners.click(); }
+async function flush() { for (let i = 0; i < 30; i += 1) await Promise.resolve(); }
+function lastRecorder() {
+  return FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1];
+}
+function resetVoice() {
+  toasts.length = 0; sentWS.length = 0; capturedTimers.length = 0;
+  srStarts = 0; srStops = 0; srInstances.length = 0;
+  gumMode = "ok"; gumCalls = 0; lastStream = null; gumDeferred = null;
+  FakeMediaRecorder.mode = "ok"; FakeMediaRecorder.instances.length = 0;
+  fileReaderMode = "ok"; sendWSResult = true;
+  navigator.mediaDevices = originalMediaDevices;
+  state.pendingTranscribe = false; state.browserVoiceArmed = false;
+  state.transcribeTimer = null; state.ws = null; state.wsConnected = true;
+  els.promptInput.value = "";
+  els.btnVoice._names.clear(); els.btnVoice.title = "Voice input";
+  els.btnVoice.attrs = {};
+  reconnectScheduled = 0; connStatuses.length = 0;
+  autoResizeCalls = 0; updateSendCalls = 0;
+  voiceRec = null; mediaRecorder = null; mediaStream = null;
+  mediaChunks = []; voiceStarting = false;
+  mediaBytes = 0; geminiStopRequested = false;
+}
+const results = {};
+async function scenario(name, fn) {
+  try { await fn(); } catch (e) { results[name] = { error: String((e && e.stack) || e) }; }
+}
+"""
+
+_VOICE_SCENARIOS = r"""
+(async () => {
+  // Unsupported recording surface: browser dictation starts synchronously in
+  // the click, before any await.
+  await scenario("unsupportedSync", async () => {
+    resetVoice();
+    navigator.mediaDevices = undefined;
+    clickVoice();
+    const syncStarts = srStarts;
+    await flush();
+    results.unsupportedSync = {
+      srStartsSync: syncStarts, srStartsAfterFlush: srStarts,
+      armed: state.browserVoiceArmed,
+    };
+  });
+
+  // Microphone denial arms the fallback; the NEXT tap (a real gesture)
+  // starts browser dictation synchronously and clears the flag.
+  await scenario("denial", async () => {
+    resetVoice();
+    gumMode = "reject";
+    clickVoice();
+    await flush();
+    const afterDenial = {
+      armed: state.browserVoiceArmed, srStarts, gumCalls,
+      toasts: toasts.slice(),
+    };
+    clickVoice();
+    const afterTapSync = { srStarts, armed: state.browserVoiceArmed };
+    results.denial = { afterDenial, afterTapSync };
+  });
+
+  // Normal flow: record, second tap stops, audio is sent, the button shows
+  // the transcribing state, clicks while pending do not re-send, and the
+  // client timer eventually clears pending and arms the fallback.
+  await scenario("recordAndSend", async () => {
+    resetVoice();
+    clickVoice();
+    await flush();
+    const rec = lastRecorder();
+    const started = {
+      recCreated: !!rec, gumCalls, srStarts,
+      voiceActive: els.btnVoice.classList.contains("voice-active"),
+    };
+    rec.emitData(new Blob(["hello audio"]));
+    clickVoice();
+    await flush();
+    const afterStop = {
+      sent: sentWS.slice(), pending: state.pendingTranscribe,
+      transcribingClass: els.btnVoice.classList.contains("voice-transcribing"),
+      title: els.btnVoice.title,
+      tracksStopped: lastStream.tracks[0].stopped,
+    };
+    clickVoice();
+    await flush();
+    const pendingClick = {
+      sentCount: sentWS.length, gumCalls, lastToast: toasts[toasts.length - 1],
+    };
+    const timer = capturedTimers.filter((t) => !t.cleared).pop();
+    const timerInfo = timer ? { ms: timer.ms } : null;
+    if (timer) timer.cb();
+    results.recordAndSend = {
+      started, afterStop, pendingClick, timerInfo,
+      afterTimer: {
+        pending: state.pendingTranscribe, armed: state.browserVoiceArmed,
+        transcribingClass: els.btnVoice.classList.contains("voice-transcribing"),
+        title: els.btnVoice.title,
+      },
+    };
+  });
+
+  // Double-click while a recording start is still in flight starts once.
+  await scenario("doubleStart", async () => {
+    resetVoice();
+    gumMode = "pending";
+    gumDeferred = makeDeferred();
+    clickVoice();
+    clickVoice();
+    const gumCallsWhileStarting = gumCalls;
+    gumDeferred.resolve(makeStream());
+    await flush();
+    results.doubleStart = {
+      gumCallsWhileStarting, gumCallsAfter: gumCalls,
+      instances: FakeMediaRecorder.instances.length,
+      recCreated: !!lastRecorder(),
+    };
+  });
+
+  // A throwing MediaRecorder constructor must not leak the microphone.
+  await scenario("ctorThrow", async () => {
+    resetVoice();
+    FakeMediaRecorder.mode = "throw";
+    clickVoice();
+    await flush();
+    results.ctorThrow = {
+      tracksStopped: lastStream ? lastStream.tracks[0].stopped : null,
+      armed: state.browserVoiceArmed, srStarts,
+    };
+  });
+
+  // A repeat tap on an already-inactive recorder waits for onstop instead
+  // of finalizing (slicing the chunks) right away.
+  await scenario("inactiveTap", async () => {
+    resetVoice();
+    clickVoice();
+    await flush();
+    const rec = lastRecorder();
+    rec.emitData(new Blob(["abc"]));
+    rec.state = "inactive";
+    clickVoice();
+    await flush();
+    const afterClick = { sent: sentWS.length, pending: state.pendingTranscribe };
+    if (rec.onstop) rec.onstop();
+    await flush();
+    results.inactiveTap = {
+      afterClick, afterOnstop: { sent: sentWS.length, pending: state.pendingTranscribe },
+    };
+  });
+
+  // Oversized recordings abort immediately, arm the fallback, and never
+  // reach the upload — even if a stray onstop fires afterwards.
+  await scenario("tooLong", async () => {
+    resetVoice();
+    clickVoice();
+    await flush();
+    const rec = lastRecorder();
+    rec.emitData({ size: 3 * 1024 * 1024 });
+    await flush();
+    const afterChunk = {
+      armed: state.browserVoiceArmed, srStarts,
+      tracksStopped: lastStream.tracks[0].stopped,
+      pending: state.pendingTranscribe, sent: sentWS.length,
+      toasts: toasts.slice(),
+    };
+    if (rec.onstop) rec.onstop();
+    await flush();
+    results.tooLong = {
+      afterChunk,
+      afterOnstop: { sent: sentWS.length, pending: state.pendingTranscribe },
+    };
+  });
+
+  // An empty recording arms the fallback instead of starting it async.
+  await scenario("empty", async () => {
+    resetVoice();
+    clickVoice();
+    await flush();
+    clickVoice();
+    await flush();
+    results.empty = {
+      armed: state.browserVoiceArmed, srStarts,
+      sent: sentWS.length, pending: state.pendingTranscribe,
+    };
+  });
+
+  // A failed send arms the fallback instead of starting it async.
+  await scenario("sendFails", async () => {
+    resetVoice();
+    sendWSResult = false;
+    clickVoice();
+    await flush();
+    lastRecorder().emitData(new Blob(["abc"]));
+    clickVoice();
+    await flush();
+    results.sendFails = {
+      armed: state.browserVoiceArmed, srStarts,
+      pending: state.pendingTranscribe,
+    };
+  });
+
+  // A WebSocket close while transcription is pending clears the wedge and
+  // arms the browser fallback.
+  await scenario("wsClose", async () => {
+    resetVoice();
+    clickVoice();
+    await flush();
+    lastRecorder().emitData(new Blob(["abc"]));
+    clickVoice();
+    await flush();
+    const before = { pending: state.pendingTranscribe };
+    connectWS();
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+    ws.listeners.close();
+    results.wsClose = {
+      before,
+      after: {
+        pending: state.pendingTranscribe, armed: state.browserVoiceArmed,
+        transcribingClass: els.btnVoice.classList.contains("voice-transcribing"),
+        reconnectScheduled, wsConnected: state.wsConnected,
+      },
+    };
+  });
+
+  console.log(JSON.stringify(results));
+})().catch((e) => {
+  console.log(JSON.stringify({ fatal: String((e && e.stack) || e) }));
+});
+"""
+
+
+class TestFrontendVoiceRecording(unittest.TestCase):
+    """Real voice functions driven in Node with fake recorder/mic/WS.
+
+    The actual voice block (and the real `connectWS` close listener) from
+    `app.js` runs against fakes: second-tap stop, denial, double-start,
+    track cleanup, blob send, armed fallback, timer and WS-close clearing.
+    """
+
+    def _run(self) -> dict:
+        source = (ADDON / "app/static/app.js").read_text(encoding="utf-8")
+        connect_src = _slice_js_function(
+            source, "function connectWS(", "\n  function scheduleReconnect"
+        )
+        voice_src = _slice_js_function(
+            source, "// Voice input:", "\n  function submitPrompt("
+        )
+        script = (
+            _VOICE_HARNESS_PREFIX
+            + "\n"
+            + connect_src
+            + "\n"
+            + voice_src
+            + "\n"
+            + _VOICE_SCENARIOS
+        )
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertTrue(lines, "voice harness printed nothing")
+        return json.loads(lines[-1])
+
+    def test_unsupported_recording_starts_browser_voice_synchronously(self) -> None:
+        results = self._run()
+        snap = results["unsupportedSync"]
+        self.assertEqual(snap["srStartsSync"], 1)
+        self.assertFalse(snap["armed"])
+
+    def test_microphone_denial_arms_fallback_for_next_tap(self) -> None:
+        results = self._run()
+        denial = results["denial"]
+        self.assertTrue(denial["afterDenial"]["armed"])
+        self.assertEqual(denial["afterDenial"]["srStarts"], 0)
+        self.assertTrue(
+            any("tap the mic again" in t for t in denial["afterDenial"]["toasts"]),
+            denial["afterDenial"]["toasts"],
+        )
+        self.assertEqual(denial["afterTapSync"]["srStarts"], 1)
+        self.assertFalse(denial["afterTapSync"]["armed"])
+
+    def test_second_tap_sends_audio_and_shows_transcribing_state(self) -> None:
+        results = self._run()
+        snap = results["recordAndSend"]
+        self.assertTrue(snap["started"]["recCreated"])
+        self.assertEqual(snap["started"]["srStarts"], 0)
+        self.assertTrue(snap["started"]["voiceActive"])
+        self.assertEqual(len(snap["afterStop"]["sent"]), 1)
+        sent = snap["afterStop"]["sent"][0]
+        self.assertEqual(sent["type"], "transcribe")
+        self.assertEqual(sent["audio"], "QUJD")
+        self.assertTrue(sent["mimeType"].startswith("audio/webm"))
+        self.assertTrue(snap["afterStop"]["pending"])
+        self.assertTrue(snap["afterStop"]["transcribingClass"])
+        self.assertEqual(snap["afterStop"]["title"], "Transcribing…")
+        self.assertTrue(snap["afterStop"]["tracksStopped"])
+        # Clicks while pending neither re-send nor start a new recording.
+        self.assertEqual(snap["pendingClick"]["sentCount"], 1)
+        self.assertEqual(snap["pendingClick"]["gumCalls"], snap["started"]["gumCalls"])
+        self.assertEqual(snap["pendingClick"]["lastToast"], "Transcribing…")
+        # The client timer (slightly above the 60 s server deadline) clears
+        # the pending state and arms the browser fallback.
+        self.assertIsNotNone(snap["timerInfo"])
+        self.assertGreater(snap["timerInfo"]["ms"], 60000)
+        self.assertFalse(snap["afterTimer"]["pending"])
+        self.assertTrue(snap["afterTimer"]["armed"])
+        self.assertFalse(snap["afterTimer"]["transcribingClass"])
+        # Double-click during start created exactly one recorder.
+        dbl = results["doubleStart"]
+        self.assertEqual(dbl["gumCallsWhileStarting"], 1)
+        self.assertEqual(dbl["gumCallsAfter"], 1)
+        self.assertEqual(dbl["instances"], 1)
+
+    def test_throwing_recorder_constructor_stops_microphone_tracks(self) -> None:
+        results = self._run()
+        snap = results["ctorThrow"]
+        self.assertTrue(snap["tracksStopped"])
+        self.assertTrue(snap["armed"])
+        self.assertEqual(snap["srStarts"], 0)
+
+    def test_inactive_recorder_finalizes_only_from_onstop(self) -> None:
+        results = self._run()
+        snap = results["inactiveTap"]
+        self.assertEqual(snap["afterClick"]["sent"], 0)
+        self.assertFalse(snap["afterClick"]["pending"])
+        self.assertEqual(snap["afterOnstop"]["sent"], 1)
+        self.assertTrue(snap["afterOnstop"]["pending"])
+
+    def test_oversized_recording_aborts_and_arms_fallback(self) -> None:
+        results = self._run()
+        snap = results["tooLong"]
+        self.assertTrue(snap["afterChunk"]["armed"])
+        self.assertEqual(snap["afterChunk"]["srStarts"], 0)
+        self.assertTrue(snap["afterChunk"]["tracksStopped"])
+        self.assertEqual(snap["afterOnstop"]["sent"], 0)
+        self.assertFalse(snap["afterOnstop"]["pending"])
+        self.assertTrue(
+            any("too long" in t.lower() for t in snap["afterChunk"]["toasts"]),
+            snap["afterChunk"]["toasts"],
+        )
+
+    def test_empty_recording_and_failed_send_arm_fallback(self) -> None:
+        results = self._run()
+        empty = results["empty"]
+        self.assertTrue(empty["armed"])
+        self.assertEqual(empty["srStarts"], 0)
+        self.assertEqual(empty["sent"], 0)
+        failed = results["sendFails"]
+        self.assertTrue(failed["armed"])
+        self.assertEqual(failed["srStarts"], 0)
+        self.assertFalse(failed["pending"])
+
+    def test_websocket_close_clears_pending_transcription(self) -> None:
+        results = self._run()
+        snap = results["wsClose"]
+        self.assertTrue(snap["before"]["pending"])
+        self.assertFalse(snap["after"]["pending"])
+        self.assertTrue(snap["after"]["armed"])
+        self.assertFalse(snap["after"]["transcribingClass"])
+        self.assertGreaterEqual(snap["after"]["reconnectScheduled"], 1)
+        self.assertFalse(snap["after"]["wsConnected"])
 
 
 class TestContInitAuthSummary(unittest.TestCase):

@@ -2072,6 +2072,12 @@ body {
   background: rgba(255, 107, 107, 0.16);
 }
 
+.composer-icon-btn.voice-transcribing {
+  color: var(--accent);
+  opacity: 0.65;
+  animation: pulse 1.2s infinite;
+}
+
 .prompt-input {
   flex: 1;
   min-width: 0;

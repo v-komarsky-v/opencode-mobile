@@ -133,9 +133,13 @@
     // Which `auth_*` command this client just sent, so the resulting broadcast
     // can be reported as "connected"/"disconnected" instead of silence.
     authAction: null,
-    // A `transcribe` request is in flight (recorded audio sent to the server);
-    // its WS `error` answer falls back to browser recognition.
+    // A `transcribe` request is in flight (recorded audio sent to the server).
+    // Its failure arms `browserVoiceArmed` instead of starting browser
+    // recognition from an async event (browsers require a real tap for it);
+    // the next mic tap then starts Web Speech synchronously.
     pendingTranscribe: false,
+    browserVoiceArmed: false,
+    transcribeTimer: null,
     connectionError: "",
   };
 
@@ -580,6 +584,11 @@
     ws.addEventListener("open", () => {
       state.wsConnected = true;
       state.reconnectAttempt = 0;
+      // A transcription sent over the previous socket can never answer now.
+      if (state.pendingTranscribe) {
+        clearPendingTranscribe();
+        armBrowserVoiceFallback();
+      }
       setConnStatus(state.acpConnected ? "online" : "connecting");
       sendWS({ type: "list_sessions" });
     });
@@ -595,6 +604,11 @@
 
     ws.addEventListener("close", () => {
       state.wsConnected = false;
+      // The pending transcription died with this socket: never wedge the mic.
+      if (state.pendingTranscribe) {
+        clearPendingTranscribe();
+        armBrowserVoiceFallback();
+      }
       setConnStatus("offline");
       scheduleReconnect();
     });
@@ -832,9 +846,10 @@
         showBanner(msg.error || "Agent turn failed", { isError: true });
         break;
       case "transcribe_result": {
-        state.pendingTranscribe = false;
+        clearPendingTranscribe();
         const text = (msg.text || "").trim();
         if (text) {
+          state.browserVoiceArmed = false;
           const existing = els.promptInput.value;
           els.promptInput.value = existing
             ? existing.replace(/\s+$/, "") + " " + text
@@ -845,15 +860,21 @@
         }
         break;
       }
-      case "error":
-        if (state.pendingTranscribe) {
-          // The server could not transcribe (no key, quota, network): keep the
-          // error toast below, then restart listening via the browser path so
-          // the tap is never a dead end. Clear the flag first so a second
-          // error cannot fall back twice.
-          state.pendingTranscribe = false;
-          showToast(msg.error || "Error");
-          startBrowserVoice();
+      case "error": {
+        // Only THIS transcription's failure counts (correlated by command /
+        // the server's transcription prefix, and only while still pending —
+        // a late error after the client timer fired falls through to the
+        // normal handling below). Unrelated errors must never be stolen by
+        // a pending transcription. Browser dictation is NOT started here:
+        // this async event is outside a tap gesture, so arm it for the next
+        // mic tap instead.
+        const transcribeFailed =
+          state.pendingTranscribe &&
+          (msg.command === "transcribe" ||
+            String(msg.error || "").startsWith("Gemini transcription unavailable"));
+        if (transcribeFailed) {
+          clearPendingTranscribe();
+          armBrowserVoiceFallback();
           break;
         }
         if (state.deletingSessionId) {
@@ -875,6 +896,7 @@
         }
         showToast(msg.error || "Error");
         break;
+      }
       case "older_history": {
         const items = Array.isArray(msg.items) ? msg.items : [];
         const prevHeight = els.messagesScroll.scrollHeight;
@@ -2364,19 +2386,67 @@
   els.btnStop.addEventListener("click", () => sendWS({ type: "cancel" }));
 
   // Voice input: Gemini transcription first (MediaRecorder audio sent to the
-  // server, which holds the API key), Web Speech API as the automatic
-  // fallback whenever recording or transcription is unavailable.
+  // server, which holds the API key), Web Speech API as the fallback. The
+  // fallback is never started from an async failure (outside a tap gesture
+  // browsers may refuse the microphone): failures arm `browserVoiceArmed`
+  // and the next mic tap starts browser dictation synchronously.
   let voiceRec = null;
   let voiceBase = "";
   let voiceFinal = "";
   let mediaRecorder = null;
   let mediaStream = null;
   let mediaChunks = [];
+  let mediaBytes = 0;
   let voiceStarting = false;
+  let geminiStopRequested = false;
+  // Well under the server's 8 MB cap; aborts runaway recordings early.
+  const MAX_RECORDED_VOICE_BYTES = 2 * 1024 * 1024;
+  // Slightly above the server's 60 s overall transcription deadline.
+  const TRANSCRIBE_TIMEOUT_MS = 65000;
   function setVoiceActive(active) {
     if (!els.btnVoice) return;
     els.btnVoice.classList.toggle("voice-active", active);
     els.btnVoice.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  function setTranscribingUI(active) {
+    if (!els.btnVoice) return;
+    els.btnVoice.classList.toggle("voice-transcribing", active);
+    els.btnVoice.title = active ? "Transcribing…" : "Voice input";
+    els.btnVoice.setAttribute("aria-label", active ? "Transcribing…" : "Voice input");
+    els.btnVoice.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  function armBrowserVoiceFallback(toastMessage) {
+    state.browserVoiceArmed = true;
+    showToast(toastMessage || "Gemini unavailable — tap the mic again for browser dictation");
+  }
+
+  function clearPendingTranscribe() {
+    state.pendingTranscribe = false;
+    if (state.transcribeTimer) {
+      clearTimeout(state.transcribeTimer);
+      state.transcribeTimer = null;
+    }
+    setTranscribingUI(false);
+  }
+
+  function startTranscribeTimer() {
+    if (state.transcribeTimer) clearTimeout(state.transcribeTimer);
+    state.transcribeTimer = setTimeout(() => {
+      state.transcribeTimer = null;
+      if (!state.pendingTranscribe) return;
+      clearPendingTranscribe();
+      armBrowserVoiceFallback();
+    }, TRANSCRIBE_TIMEOUT_MS);
+  }
+
+  function geminiRecordingSupported() {
+    return Boolean(
+      navigator.mediaDevices &&
+        navigator.mediaDevices.getUserMedia &&
+        typeof MediaRecorder !== "undefined"
+    );
   }
 
   function startBrowserVoice() {
@@ -2419,6 +2489,7 @@
     try {
       rec.start();
       setVoiceActive(true);
+      state.browserVoiceArmed = false;
       return true;
     } catch (e) {
       voiceRec = null;
@@ -2436,6 +2507,8 @@
     }
     mediaRecorder = null;
     mediaChunks = [];
+    mediaBytes = 0;
+    geminiStopRequested = false;
   }
 
   function blobToBase64(blob) {
@@ -2457,49 +2530,55 @@
     cleanupGeminiRecording();
     setVoiceActive(false);
     if (!blob.size) {
-      startBrowserVoice();
+      armBrowserVoiceFallback();
       return;
     }
     state.pendingTranscribe = true;
+    setTranscribingUI(true);
+    startTranscribeTimer();
     blobToBase64(blob)
       .then((audio) => {
+        // Timed out or the socket closed while reading: do not resurrect.
+        if (!state.pendingTranscribe) return;
         const sent = sendWS({
           type: "transcribe",
           audio,
           mimeType: blob.type || "audio/webm",
         });
         if (!sent) {
-          state.pendingTranscribe = false;
-          startBrowserVoice();
+          clearPendingTranscribe();
+          armBrowserVoiceFallback();
         }
       })
       .catch(() => {
-        state.pendingTranscribe = false;
-        startBrowserVoice();
+        if (!state.pendingTranscribe) return;
+        clearPendingTranscribe();
+        armBrowserVoiceFallback();
       });
   }
 
   function stopGeminiVoice() {
     const rec = mediaRecorder;
-    if (!rec) return;
+    if (!rec || geminiStopRequested) return;
+    geminiStopRequested = true;
     try {
+      // Finalization always happens from `onstop`; a repeat tap (or a
+      // recorder already inactive) must never slice the chunks early.
       if (rec.state !== "inactive") rec.stop();
-      else finalizeGeminiRecording(rec);
     } catch (e) {
-      finalizeGeminiRecording(rec);
+      cleanupGeminiRecording();
+      setVoiceActive(false);
+      armBrowserVoiceFallback();
     }
   }
 
   async function startGeminiVoice() {
     if (voiceStarting) return true;
-    if (
-      !navigator.mediaDevices ||
-      !navigator.mediaDevices.getUserMedia ||
-      typeof MediaRecorder === "undefined"
-    ) {
+    if (!geminiRecordingSupported()) {
       return false;
     }
     voiceStarting = true;
+    state.browserVoiceArmed = false;
     try {
       let stream;
       try {
@@ -2507,6 +2586,9 @@
       } catch (e) {
         return false;
       }
+      // Own the stream BEFORE constructing the recorder: if the constructor
+      // throws, cleanup must still be able to stop the microphone tracks.
+      mediaStream = stream;
       try {
         const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
           ? "audio/webm;codecs=opus"
@@ -2514,17 +2596,31 @@
         const rec = mimeType
           ? new MediaRecorder(stream, { mimeType })
           : new MediaRecorder(stream);
-        mediaStream = stream;
         mediaRecorder = rec;
         mediaChunks = [];
+        mediaBytes = 0;
+        geminiStopRequested = false;
         rec.ondataavailable = (event) => {
-          if (event.data && event.data.size) mediaChunks.push(event.data);
+          if (mediaRecorder !== rec || !event.data || !event.data.size) return;
+          mediaBytes += event.data.size;
+          if (mediaBytes > MAX_RECORDED_VOICE_BYTES) {
+            // Abort now instead of uploading an oversized recording. Cleanup
+            // first so a stray `onstop` from `rec.stop()` below cannot send.
+            cleanupGeminiRecording();
+            setVoiceActive(false);
+            armBrowserVoiceFallback(
+              "Recording too long — tap the mic again for browser dictation"
+            );
+            try { rec.stop(); } catch (e) { /* already stopped */ }
+            return;
+          }
+          mediaChunks.push(event.data);
         };
         rec.onerror = () => {
           if (mediaRecorder !== rec) return;
           cleanupGeminiRecording();
           setVoiceActive(false);
-          startBrowserVoice();
+          armBrowserVoiceFallback();
         };
         rec.onstop = () => finalizeGeminiRecording(rec);
         rec.start();
@@ -2542,6 +2638,12 @@
 
   if (els.btnVoice) {
     els.btnVoice.addEventListener("click", () => {
+      // Armed fallback first: this tap is the user gesture browsers require
+      // before starting SpeechRecognition/microphone access.
+      if (state.browserVoiceArmed) {
+        startBrowserVoice();
+        return;
+      }
       if (voiceRec) {
         try { voiceRec.stop(); } catch (e) { /* already stopped */ }
         return;
@@ -2550,12 +2652,22 @@
         stopGeminiVoice();
         return;
       }
-      if (state.pendingTranscribe || voiceStarting) return;
+      if (state.pendingTranscribe) {
+        showToast("Transcribing…");
+        return;
+      }
+      if (voiceStarting) return;
+      // Synchronous preflight: without getUserMedia/MediaRecorder there is
+      // nothing to await — start browser dictation right in this gesture.
+      if (!geminiRecordingSupported()) {
+        startBrowserVoice();
+        return;
+      }
       startGeminiVoice()
         .then((started) => {
-          if (!started) startBrowserVoice();
+          if (!started) armBrowserVoiceFallback();
         })
-        .catch(() => startBrowserVoice());
+        .catch(() => armBrowserVoiceFallback());
     });
   }
 

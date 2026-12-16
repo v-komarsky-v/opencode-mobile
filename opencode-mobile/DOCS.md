@@ -87,7 +87,7 @@ Tapping the microphone button records audio in the browser and sends it to the a
 
 To enable it, create a key in [Google AI Studio](https://aistudio.google.com/app/apikey) (**API keys**) and paste it into the `gemini_api_key` option above, then restart the add-on. A free tier exists (per-project limits, resetting at midnight Pacific). The key stays inside the add-on: it is read from the add-on options at startup, never sent to the browser and never logged, and it is used only for the transcription request.
 
-With no key configured, a quota/network failure, or a browser without `MediaRecorder`/`getUserMedia`, voice input automatically falls back to the browser's own Web Speech recognition (where supported).
+With no key configured or a quota/network failure, tap the microphone button once more when prompted (“Gemini unavailable — tap the mic again…”) and voice input continues with the browser's own Web Speech recognition (where supported); a browser without `MediaRecorder`/`getUserMedia` goes straight there.
 
 ### `opencode.json` is add-on-owned in part
 

@@ -7,7 +7,7 @@ Licensed under MIT — see LICENSE.
 ## 0.1.2
 
 - **Gemini voice transcription**: the microphone button now records audio in the browser (`MediaRecorder`), sends it to the add-on, and the server transcribes it with Gemini (`gemini-transcribe-1`, SMART mode, with one retry on `gemini-3.5-transcribe`). The result is appended to the prompt field. Configure it with the new optional `gemini_api_key` add-on option (a Google AI Studio key; a free tier exists) — the key stays inside the add-on and is never sent to the browser.
-- **Web Speech fallback**: when no key is configured, the Gemini quota is exhausted, or recording/transcription fails for any reason, voice input automatically falls back to the previous browser Web Speech recognition path.
+- **Web Speech fallback**: when no key is configured, the Gemini quota is exhausted, or recording/transcription fails for any reason, the next microphone tap (prompted with “Gemini unavailable — tap the mic again…”) continues with the previous browser Web Speech recognition path.
 
 ## 0.1.1
 
